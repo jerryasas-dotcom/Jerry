@@ -199,6 +199,7 @@
         <li>每筆風險 ≤ 本金 0.5–1%；單日虧損達 2% 停手。</li>
         <li>到目標 1 出一半，停損移到成本；13:20 前全部平倉。</li>
         <li>放空須有當沖資格，且無「暫停先賣後買」註記。</li>
+        <li>隔日沖分點（凱基台北、土城永寧等）大買的股票，隔天開盤容易被倒貨：不追高，開高走低可短空。</li>
       </ol>
       <p class="sub" style="margin-top:10px">報價來源：證交所基本市況報導（約 5 秒延遲），經由你自己的 Cloudflare Worker 轉送。名單每個交易日 15:40、21:40 由 GitHub Actions 自動更新。僅供參考，非投資建議。</p>
     </div>
@@ -373,7 +374,7 @@ function render(){
   tbl.innerHTML = `<thead><tr>${COLS(side).map(c=>`<th class="${c.l?'l':''}" data-k="${c.k}">${c.t}${state.sort&&state.sort.k===c.k?(state.sort.dir>0?' ↑':' ↓'):''}</th>`).join('')}</tr></thead>
   <tbody>${data.length?data.map(({row,q,st,chg})=>{
     const lv=levels(row,side); const near=st.k==='wait'&&st.dist!=null&&st.dist>=0&&st.dist<0.5;
-    const tags=[]; if(row['昨日漲停']===true||row['昨日漲停']==='True') tags.push('昨漲停'); if(row['放空類型']) tags.push(row['放空類型']); if(row['暫停先賣註記']==='Y') tags.push('暫停先賣');
+    const tags=[]; if(row['昨日漲停']===true||row['昨日漲停']==='True') tags.push('昨漲停'); if(row['放空類型']) tags.push(row['放空類型']); if(row['暫停先賣註記']==='Y') tags.push('暫停先賣'); const dnv=num(row['隔日沖淨買億']); if(dnv!=null&&dnv>=0.3) tags.push('⚠隔日沖買'+dnv.toFixed(1)+'億');
     return `<tr class="${near?'near':''}">
       <td class="l"><span class="code">${row['代號']}</span><span class="name">${row['名稱']}</span><br><span class="ind">${row['產業']||''}${tags.length?' · '+tags.join(' · '):''}</span></td>
       <td>${q&&q.price!=null?fmt(q.price):'—'}<br><span class="ind">昨收 ${fmt(num(row['收']))}</span></td>
@@ -397,7 +398,7 @@ function renderCards(data, side){
   if(!data.length){ box.innerHTML=`<div class="empty">${L?'今天沒有多方候選':'今天沒有空方候選'}</div>`; return; }
   box.innerHTML=data.map(({row,q,st,chg})=>{
     const lv=levels(row,side); const near=st.k==='wait'&&st.dist!=null&&st.dist>=0&&st.dist<0.5;
-    const tags=[]; if(row['昨日漲停']===true||row['昨日漲停']==='True') tags.push('昨漲停'); if(row['放空類型']) tags.push(row['放空類型']); if(row['暫停先賣註記']==='Y') tags.push('暫停先賣');
+    const tags=[]; if(row['昨日漲停']===true||row['昨日漲停']==='True') tags.push('昨漲停'); if(row['放空類型']) tags.push(row['放空類型']); if(row['暫停先賣註記']==='Y') tags.push('暫停先賣'); const dnv=num(row['隔日沖淨買億']); if(dnv!=null&&dnv>=0.3) tags.push('⚠隔日沖買'+dnv.toFixed(1)+'億');
     return `<div class="mc ${near?'near':''}">
       <div class="r1"><div><span class="code">${row['代號']}</span><span class="name">${row['名稱']}</span></div>
         <div><span class="px">${q&&q.price!=null?fmt(q.price):'—'}</span> ${signed(chg)}</div></div>
@@ -480,7 +481,7 @@ function renderWatch(){
   const tagOf=code=>[...(r.longs||[]).filter(x=>x['代號']===code).map(()=>'多方候選'),...(r.shorts||[]).filter(x=>x['代號']===code).map(()=>'空方候選')];
   box.innerHTML=WATCH.map(code=>{
     const s=state.stockMap[code], q=state.quotes[code], name=(s&&s.name)||(q&&q.name)||'', chg=q?pct(q.price,q.prev):null, lv=s?calcLevels(s):null;
-    const tags=tagOf(code); if(s&&s.dt===false) tags.push('⚠ 非當沖標的'); if(s&&s.dtf==='Y') tags.push('⚠ 暫停先賣');
+    const tags=tagOf(code); if(s&&s.dt===false) tags.push('⚠ 非當沖標的'); if(s&&s.dn&&s.val&&s.dn/s.val>=0.03) tags.push('⚠ 隔日沖大買'); if(s&&s.dtf==='Y') tags.push('⚠ 暫停先賣');
     let body;
     if(!lv){ body=`<div class="foot">${s?'資料不足，無法計算點位':'不在每日資料中（可能是興櫃、權證或代號有誤），只顯示即時報價'}</div>`; }
     else{
@@ -490,11 +491,14 @@ function renderWatch(){
           <span>停損</span><span style="color:#ff8a8a">${fmt(x.stop)}</span>
           <span>目標</span><span style="color:#7fd88a">${x.t1===x.t2?fmt(x.t1):fmt(x.t1)+' / '+fmt(x.t2)}</span>
           <span>${isL?'拉回':'反彈'}</span><span>${fmt(x.pb)} <span class="ind">損 ${fmt(x.pbs)}</span></span></div></div>`; };
+      const dnPct = (s.dn!=null && s.val) ? s.dn/s.val*100 : null;
+      const dnLine = (s.dn!=null && Math.abs(s.dn)>=0.1 && !(s.note||'').includes('隔日沖'))
+        ? `<br><span style="color:${s.dn>0?'var(--warn)':'var(--ink-2)'}">${s.dn>0?'⚠ 隔日沖分點買超':'隔日沖分點賣超'} ${Math.abs(s.dn).toFixed(1)} 億${dnPct!=null?`（占成交值 ${Math.abs(dnPct).toFixed(0)}%）`:''}：${s.dnb||''}</span>` : '';
       const chip = s.mkt==='tse'
         ? `量比 ${fmt(s.rv,2)} · 成交值 ${fmt(s.val,1)} 億 · 外資 ${fmt(s.fi,0)} 張${s.fs?`（連${s.fs>0?'買':'賣'}${Math.abs(s.fs)}天）`:''} · 投信 ${fmt(s.it,0)} 張${s.ts?`（連${s.ts>0?'買':'賣'}${Math.abs(s.ts)}天）`:''}${s.note?'<br>籌碼：'+s.note:''}`
-        : '上櫃股：只提供價量點位，暫無法人籌碼資料';
+        : '上櫃股：暫無法人籌碼資料';
       body=`${priceBar(lv.L,'long',q)}<div class="two">${side('多方',lv.L,true)}${side('空方',lv.S,false)}</div>
-        <div class="foot">昨收 ${fmt(s.c)}（${s.ret1!=null?(s.ret1>0?'+':'')+s.ret1.toFixed(2)+'%':'—'}）· 5日 ${s.ret5!=null?s.ret5.toFixed(1)+'%':'—'} · ATR ${s.atrp!=null?s.atrp.toFixed(1)+'%':'—'} · P ${fmt(lv.P)} · R1 ${fmt(lv.R1)} · S1 ${fmt(lv.S1)} · 漲停 ${fmt(lv.lu)} / 跌停 ${fmt(lv.ld)}<br>${chip}</div>`;
+        <div class="foot">昨收 ${fmt(s.c)}（${s.ret1!=null?(s.ret1>0?'+':'')+s.ret1.toFixed(2)+'%':'—'}）· 5日 ${s.ret5!=null?s.ret5.toFixed(1)+'%':'—'} · ATR ${s.atrp!=null?s.atrp.toFixed(1)+'%':'—'} · P ${fmt(lv.P)} · R1 ${fmt(lv.R1)} · S1 ${fmt(lv.S1)} · 漲停 ${fmt(lv.lu)} / 跌停 ${fmt(lv.ld)}<br>${chip}${dnLine}</div>`;
     }
     return `<div class="mc wc"><div class="r1"><div><span class="code">${code}</span><span class="name">${name}</span></div>
         <div style="white-space:nowrap"><span class="px">${q&&q.price!=null?fmt(q.price):'—'}</span> ${signed(chg)}<button class="xbtn" data-rm="${code}" title="移除">×</button></div></div>
@@ -537,5 +541,6 @@ saveWatch();
 loadStocks().then(()=>{ loadReport(); });
 schedule();
 </script>
+<script src="market.js"></script>
 </body>
 </html>
