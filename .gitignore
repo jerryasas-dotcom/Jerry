@@ -1,0 +1,7 @@
+# 不上傳到 GitHub 的檔案
+data/cache/
+data/.dashboard_key
+output/
+__pycache__/
+*.pyc
+.DS_Store
