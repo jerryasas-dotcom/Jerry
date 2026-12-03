@@ -53,6 +53,8 @@ def export_stocks(date: str) -> int:
     df = pd.read_csv(p, encoding="utf-8-sig", dtype={"code": str, "dt_flag": str})
     rows = []
     for rec in df.to_dict(orient="records"):
+        if rec.get("market") == "otc" and not re.match(r"^(\d{4}|00\w+)$", str(rec.get("code"))):
+            continue  # 上櫃只留股票與 ETF，排除權證等
         row = []
         for _, col, nd in STOCK_FIELDS:
             v = rec.get(col)
