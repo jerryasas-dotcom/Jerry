@@ -281,6 +281,8 @@ function levels(row, side){
 }
 function status(row, side, q){
   const L=levels(row,side);
+  // 報價還是名單資料日（或更早）的收盤價 → 新的交易日還沒開始，不判斷觸發
+  if(q && q.date && state.report && state.report.date && String(q.date) <= String(state.report.date)) return {k:'pre',txt:'待開盤',cls:'b-muted',icon:'◌',dist:null};
   if(!q||q.price==null||q.open==null) return {k:'wait',txt:PROXY?'未開盤':'無報價',cls:'b-muted',icon:'◌',dist:null};
   const p=q.price, dist = side==='long' ? (L.entry-p)/p*100 : (p-L.entry)/p*100;
   if(side==='long'){
