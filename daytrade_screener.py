@@ -32,6 +32,7 @@ import datetime as dt
 import io
 import json
 import math
+import re
 import time
 from pathlib import Path
 
@@ -45,9 +46,21 @@ except ImportError:  # 讓純計算函式在沒有 requests 的環境也能測�
 BASE = "https://www.twse.com.tw/rwd/zh"
 TDCC_URL = "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"
 TPEX_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
+BROKER_URL = "https://fubon-ebrokerdj.fbs.com.tw/z/zg/zgb/zgb0.djhtm"  # 券商分點進出排行（公開網頁）
+DEFAULT_DAYTRADE_BROKERS = [  # 名稱, 總公司代號 a, 分點代號 b, 類別（市場俗稱，非官方名單）
+    ("凱基-台北", "9200", "9268", "主要"), ("凱基-松山", "9200", "9217", "主要"),
+    ("元大-土城永寧", "9800", "9875", "主要"), ("國票-敦北法人", "7790", "0037003700390063", "主要"),
+    ("富邦-建國", "9600", "9658", "主要"), ("群益金鼎-大安", "9100", "0039003100380065", "主要"),
+    ("美林", "1440", "1440", "外資"), ("摩根大通", "8440", "8440", "外資"),
+    ("凱基-嘉義", "9200", "9252", "嘉義幫"), ("富邦-嘉義", "9600", "9692", "嘉義幫"),
+    ("元大-嘉義", "9800", "0039003800390067", "嘉義幫"),
+    ("凱基-虎尾", "9200", "9236", "虎尾幫"), ("富邦-虎尾", "9600", "9697", "虎尾幫"),
+    ("元大-虎尾", "9800", "003900380030006c", "虎尾幫"),
+]
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / "data" / "cache"
 OUT = HERE / "output"
+DAYTRADE_BROKER_FILE = HERE / "data" / "隔日沖券商.csv"
 
 INDUSTRY_TYPES = ["01", "02", "03", "04", "05", "06", "08", "09", "10", "11", "12",
                   "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24",
@@ -152,6 +165,27 @@ class TWSE:
 
     def sbl(self, date):
         return self.get("/marginTrading/TWT93U", {"date": date}, f"TWT93U_{date}")
+
+    def broker_page(self, a: str, b: str, date: str) -> str | None:
+        """某券商分點某日的買賣超排行（金額，仟元）。快取到 data/cache。"""
+        f = CACHE / f"BRK_{date}_{a}_{b}.html"
+        if f.exists():
+            return f.read_text(encoding="utf-8")
+        d = dt.datetime.strptime(date, "%Y%m%d")
+        ds = f"{d.year}-{d.month}-{d.day}"
+        try:
+            r = self.s.get(BROKER_URL, params={"a": a, "b": b, "c": "B", "e": ds, "f": ds}, timeout=20)
+            r.raise_for_status()
+            html = r.content.decode("cp950", errors="replace")
+            time.sleep(1.0)
+        except Exception as e:  # noqa: BLE001
+            print(f"   ⚠ 分點 {a}/{b} 抓取失敗：{e}")
+            return None
+        m = re.search(r"資料日期：(\d{8})", html)
+        if not m or m.group(1) != date:
+            return None  # 網站還沒更新到這一天
+        f.write_text(html, encoding="utf-8")
+        return html
 
     def tpex(self):
         """櫃買中心上櫃股票每日收盤行情（最新一個交易日）。失敗回傳 None。"""
@@ -331,6 +365,63 @@ def inst_streaks(t86_list: list[pd.DataFrame]) -> pd.DataFrame:
                          for c in codes], columns=["code", "f_streak", "t_streak"])
 
 
+_ROW_RE = re.compile(
+    r"(?:GenLink2stk\('A[A-Z](\w+)','([^']*)'\)|Link2Stk\('(\w+)'\);?\\?\"?>([^<]*)<)"
+    r"[\s\S]*?<td[^>]*>\s*(-?[\d,]+)\s*</td>\s*<td[^>]*>\s*(-?[\d,]+)\s*</td>\s*<td[^>]*>\s*(-?[\d,]+)\s*</td>")
+
+
+def parse_broker_page(html: str) -> list[dict]:
+    """解析分點進出排行：回傳 [{code, name, buy, sell, net}]（仟元）。"""
+    out = []
+    for m in _ROW_RE.finditer(html or ""):
+        code = m.group(1) or m.group(3)
+        name = m.group(2) or re.sub(r"^\w+?(?=[^\x00-\x7f])", "", (m.group(4) or "").strip())
+        buy, sell, net = (to_num(x) for x in m.group(5, 6, 7))
+        if code and not math.isnan(net):
+            out.append({"code": code, "name": name, "buy": buy, "sell": sell, "net": net})
+    return out
+
+
+def load_daytrade_brokers() -> list[tuple[str, str, str, str]]:
+    """讀 data/隔日沖券商.csv（可自行增刪）；沒有就用預設名單並寫出檔案。"""
+    if DAYTRADE_BROKER_FILE.exists():
+        df = pd.read_csv(DAYTRADE_BROKER_FILE, dtype=str, encoding="utf-8-sig").fillna("")
+        return [(r["名稱"], r["總公司代號"], r["分點代號"], r.get("類別", "")) for _, r in df.iterrows() if r["名稱"]]
+    DAYTRADE_BROKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(DEFAULT_DAYTRADE_BROKERS, columns=["名稱", "總公司代號", "分點代號", "類別"]) \
+        .to_csv(DAYTRADE_BROKER_FILE, index=False, encoding="utf-8-sig")
+    return DEFAULT_DAYTRADE_BROKERS
+
+
+def _fmt_amt(v_k: float) -> str:
+    """仟元 → '1.2億' 或 '350萬'"""
+    return f"{v_k / 1e5:.1f}億" if v_k >= 1e4 else f"{v_k / 10:.0f}萬"
+
+
+def daytrade_broker_flows(api: "TWSE", date: str) -> pd.DataFrame:
+    """隔日沖分點當日買賣超彙總：code, dn_net(仟元), dn_brokers(說明)。"""
+    brokers = load_daytrade_brokers()
+    per = {}
+    ok = 0
+    for name, a, b, _ in brokers:
+        html = api.broker_page(a, b, date)
+        if html is None:
+            continue
+        ok += 1
+        for row in parse_broker_page(html):
+            d = per.setdefault(row["code"], {"net": 0.0, "who": []})
+            d["net"] += row["net"]
+            if abs(row["net"]) >= 1000:  # 1,000 仟元 = 0.1 億以上才列名
+                d["who"].append((name, row["net"]))
+    print(f"   ✓ 隔日沖分點 {ok}/{len(brokers)} 個抓到資料")
+    rows = []
+    for code, d in per.items():
+        who = sorted(d["who"], key=lambda x: -abs(x[1]))[:3]
+        txt = "、".join(f"{n}{'買' if v > 0 else '賣'}{_fmt_amt(abs(v))}" for n, v in who)
+        rows.append({"code": code, "dn_net": d["net"], "dn_brokers": txt})
+    return pd.DataFrame(rows, columns=["code", "dn_net", "dn_brokers"])
+
+
 def _pick(d: dict, *names):
     for n in names:
         if n in d and d[n] not in (None, ""):
@@ -451,6 +542,16 @@ def chip_scores(r) -> tuple[float, float, str]:
     sbl_sell = nz(r.get("sbl_sell"))
     if sbl_sell > 0 and nz(r.get("volume")) > 0 and sbl_sell / (r["volume"] / 1000) > 0.03:
         S += 0.5; L -= 0.5; notes.append(f"借券賣出{sbl_sell:,.0f}張")
+    dn = nz(r.get("dn_net"))
+    if dn and nz(r.get("value")) > 0:
+        ratio = dn * 1000 / r["value"] * 100  # 隔日沖淨買超占當日成交值 %
+        who = r.get("dn_brokers") or ""
+        if ratio >= 8:
+            L -= 1.5; S += 1.5; notes.append(f"⚠隔日沖大買{_fmt_amt(dn)}({ratio:.0f}%)：{who}")
+        elif ratio >= 3:
+            L -= 1; S += 1; notes.append(f"⚠隔日沖買{_fmt_amt(dn)}({ratio:.0f}%)：{who}")
+        elif ratio <= -3:
+            notes.append(f"隔日沖已倒貨{_fmt_amt(-dn)}")
     bc = r.get("big_chg")
     if bc is not None and not (isinstance(bc, float) and math.isnan(bc)):
         if bc > 0.2:
@@ -469,7 +570,7 @@ def score_long(r) -> float:
 
 def score_short(r) -> float:
     s = min(r["rel_vol"], 4) * 1.0 + (1 - r["close_pos"]) * 2 + min(r["atr_pct"], 8) / 2 + r["chip_short"]
-    if r["short_type"] == "高檔爆量長上影":
+    if r["short_type"] in ("高檔爆量長上影", "隔日沖倒貨"):
         s += 1
     return round(s, 2)
 
@@ -527,6 +628,10 @@ def screen(feat: pd.DataFrame, min_value: float, min_avg_value: float, min_atr: 
     s.loc[below20, "short_type"] = "跌破月線＋法人賣"
     s.loc[weak, "short_type"] = "弱勢續跌"
     s.loc[reversal, "short_type"] = "高檔爆量長上影"
+    if "dn_net" in s:
+        dn_ratio = s["dn_net"].fillna(0) * 1000 / s["value"] * 100
+        dump = (dn_ratio >= 5) & (s["close_pos"] >= 0.5)
+        s.loc[dump, "short_type"] = "隔日沖倒貨"
     shorts = s[s["short_type"] != ""].copy()
     shorts["score"] = shorts.apply(score_short, axis=1) if len(shorts) else []
     shorts = shorts.sort_values("score", ascending=False).head(top_short)
@@ -552,6 +657,7 @@ def build_table(df: pd.DataFrame, side: str) -> pd.DataFrame:
             "大戶週增減": None if math.isnan(nz(r["big_chg"], math.nan)) else round(r["big_chg"], 2),
             "籌碼分": r["chip_long"] if side == "long" else r["chip_short"],
             "籌碼說明": r["chip_note"],
+            "隔日沖淨買億": None if math.isnan(nz(r.get("dn_net"), math.nan)) else round(r["dn_net"] / 1e5, 2),
         }
         if side == "long":
             base["昨日漲停"] = bool(r["limit_up_today"])
@@ -640,11 +746,16 @@ def main():
     margin = first_available(api.margin, parse_margin, dates, "融資融券")
     sbl = first_available(api.sbl, parse_sbl, dates, "借券賣出")
     tdcc = pd.DataFrame(columns=["code", "big_pct", "big_chg"]) if args.no_tdcc else tdcc_with_change(api)
+    try:
+        dnf = daytrade_broker_flows(api, last)
+    except Exception as e:  # noqa: BLE001
+        print(f"   ⚠ 隔日沖分點資料失敗（略過）：{e}")
+        dnf = pd.DataFrame(columns=["code", "dn_net", "dn_brokers"])
 
     print("④ 計算指標 …")
     feat = compute_features(hist)
     feat["industry"] = feat["code"].map(ind_map).fillna("其他/ETF")
-    for df in (dtr, t86_today, streaks, margin, sbl, tdcc):
+    for df in (dtr, t86_today, streaks, margin, sbl, tdcc, dnf):
         feat = feat.merge(df, on="code", how="left")
     feat["can_daytrade"] = feat["dt_shares"].notna()
     feat["dt_flag"] = feat["dt_flag"].fillna("")
@@ -681,8 +792,13 @@ def main():
         otc = pd.DataFrame()
     cols = ["code", "name", "industry", "market", "open", "high", "low", "close", "ret1", "ret5", "atr14", "atr_pct",
             "ma5", "ma20", "rel_vol", "value_e8", "foreign", "trust", "f_streak", "t_streak",
-            "chip_long", "chip_short", "chip_note", "dt_flag", "can_daytrade"]
+            "chip_long", "chip_short", "chip_note", "dt_flag", "can_daytrade", "dn_yi", "dn_brokers"]
     otc = otc[~otc["code"].isin(feat["code"])] if len(otc) else otc
+    if len(otc):
+        otc = otc.merge(dnf, on="code", how="left")
+    feat["dn_yi"] = feat["dn_net"] / 1e5
+    if len(otc):
+        otc["dn_yi"] = otc["dn_net"] / 1e5
     allst = pd.concat([feat.reindex(columns=cols), otc.reindex(columns=cols)], ignore_index=True)
     allst.round(4).to_csv(OUT / f"{last}_全部個股.csv", index=False, encoding=enc)
     print(f"   全部個股：上市 {int((allst['market'] == 'tse').sum())} 檔、上櫃 {int((allst['market'] == 'otc').sum())} 檔")

@@ -42,6 +42,7 @@ STOCK_FIELDS = [  # (網站欄位, CSV 欄位, 小數位)
     ("fi", "foreign", 0), ("it", "trust", 0), ("fs", "f_streak", 0), ("ts", "t_streak", 0),
     ("cl", "chip_long", 1), ("cs", "chip_short", 1), ("note", "chip_note", None),
     ("dtf", "dt_flag", None), ("dt", "can_daytrade", None),
+    ("dn", "dn_yi", 2), ("dnb", "dn_brokers", None),  # 隔日沖分點淨買超（億）與分點
 ]
 
 
@@ -50,7 +51,7 @@ def export_stocks(date: str) -> int:
     p = OUT / f"{date}_全部個股.csv"
     if not p.exists():
         return 0
-    df = pd.read_csv(p, encoding="utf-8-sig", dtype={"code": str, "dt_flag": str})
+    df = pd.read_csv(p, encoding="utf-8-sig", dtype={"code": str, "dt_flag": str, "dn_brokers": str})
     rows = []
     for rec in df.to_dict(orient="records"):
         if rec.get("market") == "otc" and not re.match(r"^(\d{4}|00\w+)$", str(rec.get("code"))):
