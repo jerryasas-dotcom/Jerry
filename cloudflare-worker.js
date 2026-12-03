@@ -5,7 +5,7 @@
  *
  * 用法：?codes=2330,3037,2886  → 回傳 {msgArray:[...]}（含加權 t00、櫃買 o00）
  */
-const ALLOW_ORIGIN = "*";   // 建議改成你的網站，例如 "https://你的帳號.github.io"
+const ALLOW_ORIGIN = "https://jerryasas-dotcom.github.io";   // 只允許你的網站使用（要開放給任何網站就改成 "*"）
 const MIS = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp";
 
 export default {

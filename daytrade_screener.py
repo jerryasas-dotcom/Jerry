@@ -44,6 +44,7 @@ except ImportError:  # 讓純計算函式在沒有 requests 的環境也能測�
 
 BASE = "https://www.twse.com.tw/rwd/zh"
 TDCC_URL = "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"
+TPEX_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / "data" / "cache"
 OUT = HERE / "output"
@@ -151,6 +152,16 @@ class TWSE:
 
     def sbl(self, date):
         return self.get("/marginTrading/TWT93U", {"date": date}, f"TWT93U_{date}")
+
+    def tpex(self):
+        """櫃買中心上櫃股票每日收盤行情（最新一個交易日）。失敗回傳 None。"""
+        try:
+            r = self.s.get(TPEX_URL, timeout=60)
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:  # noqa: BLE001
+            print(f"   ⚠ 上櫃行情抓取失敗（略過）：{e}")
+            return None
 
     def tdcc(self) -> str | None:
         """集保股權分散表（最新一週，CSV）。失敗回傳 None。"""
@@ -320,6 +331,53 @@ def inst_streaks(t86_list: list[pd.DataFrame]) -> pd.DataFrame:
                          for c in codes], columns=["code", "f_streak", "t_streak"])
 
 
+def _pick(d: dict, *names):
+    for n in names:
+        if n in d and d[n] not in (None, ""):
+            return d[n]
+    return None
+
+
+def parse_tpex(js) -> tuple[str | None, pd.DataFrame]:
+    """TPEx OpenAPI → (資料日 YYYYMMDD, 行情 DataFrame)"""
+    if not js:
+        return None, pd.DataFrame()
+    rows, date = [], None
+    for x in js:
+        code = str(_pick(x, "SecuritiesCompanyCode", "Code", "代號") or "").strip()
+        close = to_num(_pick(x, "Close", "ClosingPrice", "收盤"))
+        if not code or math.isnan(close):
+            continue
+        d = str(_pick(x, "Date", "日期") or "").strip()
+        if d and date is None:
+            date = (str(int(d[:-4]) + 1911) + d[-4:]) if len(d) == 7 else d.replace("/", "")
+        rows.append({
+            "code": code, "name": str(_pick(x, "CompanyName", "Name", "名稱") or "").strip(),
+            "open": to_num(_pick(x, "Open", "OpeningPrice")), "high": to_num(_pick(x, "High", "HighestPrice")),
+            "low": to_num(_pick(x, "Low", "LowestPrice")), "close": close,
+            "change": nz(to_num(_pick(x, "Change", "漲跌")), 0.0),
+            "volume": to_num(_pick(x, "TradingShares", "TradeVolume")),
+            "value": to_num(_pick(x, "TransactionAmount", "TradeValue")),
+        })
+    return date, pd.DataFrame(rows)
+
+
+def tpex_features(api: "TWSE") -> pd.DataFrame:
+    """上櫃股：每天存一份快照到 data/cache，累積多天後就能算 ATR、均線。"""
+    date, df = parse_tpex(api.tpex())
+    if date and len(df):
+        df.to_csv(CACHE / f"TPEX_{date}.csv", index=False)
+        print(f"   ✓ 上櫃 {date} {len(df)} 檔")
+    files = sorted(CACHE.glob("TPEX_*.csv"))[-25:]
+    if not files:
+        return pd.DataFrame()
+    hist = pd.concat([pd.read_csv(f, dtype={"code": str}).assign(date=f.stem[5:]) for f in files], ignore_index=True)
+    feat = compute_features(hist)
+    feat["industry"] = "上櫃"
+    feat["market"] = "otc"
+    return feat
+
+
 # ================================================================ 計算
 def compute_features(hist: pd.DataFrame) -> pd.DataFrame:
     hist = hist.sort_values(["code", "date"]).copy()
@@ -328,7 +386,7 @@ def compute_features(hist: pd.DataFrame) -> pd.DataFrame:
     hist["tr"] = pd.concat([hist["high"] - hist["low"],
                             (hist["high"] - hist["prev_close"]).abs(),
                             (hist["low"] - hist["prev_close"]).abs()], axis=1).max(axis=1)
-    hist["atr14"] = g["tr"].transform(lambda s: s.rolling(14, min_periods=10).mean())
+    hist["atr14"] = g["tr"].transform(lambda s: s.rolling(14, min_periods=1).mean())
     hist["ma5"] = g["close"].transform(lambda s: s.rolling(5).mean())
     hist["ma20"] = g["close"].transform(lambda s: s.rolling(20, min_periods=15).mean())
     hist["avg_value20"] = g["value"].transform(lambda s: s.shift(1).rolling(20, min_periods=10).mean())
@@ -613,6 +671,21 @@ def main():
     long_tbl.to_csv(OUT / f"{last}_多方候選_點位.csv", index=False, encoding=enc)
     short_tbl.to_csv(OUT / f"{last}_空方候選_點位.csv", index=False, encoding=enc)
     top_value.to_csv(OUT / f"{last}_成交值前30.csv", index=False, encoding=enc)
+
+    # 全部個股（給網站搜尋用）：上市 + 上櫃
+    feat["market"] = "tse"
+    try:
+        otc = tpex_features(api)
+    except Exception as e:  # noqa: BLE001
+        print(f"   ⚠ 上櫃資料處理失敗（略過）：{e}")
+        otc = pd.DataFrame()
+    cols = ["code", "name", "industry", "market", "open", "high", "low", "close", "ret1", "ret5", "atr14", "atr_pct",
+            "ma5", "ma20", "rel_vol", "value_e8", "foreign", "trust", "f_streak", "t_streak",
+            "chip_long", "chip_short", "chip_note", "dt_flag", "can_daytrade"]
+    otc = otc[~otc["code"].isin(feat["code"])] if len(otc) else otc
+    allst = pd.concat([feat.reindex(columns=cols), otc.reindex(columns=cols)], ignore_index=True)
+    allst.round(4).to_csv(OUT / f"{last}_全部個股.csv", index=False, encoding=enc)
+    print(f"   全部個股：上市 {int((allst['market'] == 'tse').sum())} 檔、上櫃 {int((allst['market'] == 'otc').sum())} 檔")
 
     def tbl(df):
         if df.empty:
