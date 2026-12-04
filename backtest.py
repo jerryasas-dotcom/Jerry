@@ -93,7 +93,10 @@ def yahoo_many(syms: list[str], rng: str, itv: str) -> dict:
 def _frame(x: dict) -> pd.DataFrame:
     if not x or not x.get("ts"):
         return pd.DataFrame(columns=["t", "o", "h", "l", "c", "date", "hm"])
-    df = pd.DataFrame({"t": x["ts"], "o": x["o"], "h": x["h"], "l": x["l"], "c": x["c"]}).dropna()
+    df = pd.DataFrame({"t": x["ts"], "o": x["o"], "h": x["h"], "l": x["l"], "c": x["c"],
+                       "v": x.get("v") or [0] * len(x["ts"])})
+    df = df.dropna(subset=["o", "h", "l", "c"])
+    df["v"] = df["v"].fillna(0)
     g = x.get("g") or 0
     loc = [dt.datetime.fromtimestamp(t + g, dt.timezone.utc) for t in df["t"]]
     df["date"] = [d.strftime("%Y%m%d") for d in loc]
@@ -226,7 +229,30 @@ RULES = {"open": "原規則（09:00 起突破就進場）", "0915": "09:15 後�
          "orb": "09:15 後＋突破開盤 15 分鐘高點（空：跌破低點）",
          "0915_m": "09:15 後＋大盤濾網",
          "orb_m": "開盤區間突破＋大盤濾網",
-         "orb_mx": "開盤區間突破＋大盤濾網＋大盤轉向出場"}
+         "orb_mx": "開盤區間突破＋大盤濾網＋大盤轉向出場",
+         "0915_m_vw": "09:15 後＋大盤濾網＋個股站上均價線（VWAP）",
+         "0915_m_op": "09:15 後＋大盤濾網＋個股守住自己的開盤價"}
+
+
+def stock_fn(bars: pd.DataFrame, side: str, kind: str):
+    """個股濾網（只用 hm 之前已完成的 K 棒）：vw＝收盤在當日 VWAP 之上（空：之下）；op＝收盤在當日開盤價之上（空：之下）"""
+    if bars is None or bars.empty:
+        return None
+    hms = list(bars["hm"]); cs = list(bars["c"]); o0 = float(bars["o"].iloc[0])
+    tp = ((bars["h"] + bars["l"] + bars["c"]) / 3).tolist(); vs = bars["v"].tolist() if "v" in bars else [0] * len(hms)
+
+    def ok(hm):
+        idx = [i for i, h in enumerate(hms) if h < hm]
+        if not idx:
+            return True
+        last = cs[idx[-1]]
+        if kind == "op":
+            ref = o0
+        else:
+            vol = sum(vs[i] for i in idx)
+            ref = sum(tp[i] * vs[i] for i in idx) / vol if vol > 0 else sum(tp[i] for i in idx) / len(idx)
+        return last > ref if side == "long" else last < ref
+    return ok
 
 
 def market_fn(mb: pd.DataFrame, side: str):
@@ -246,11 +272,21 @@ def market_fn(mb: pd.DataFrame, side: str):
 def simulate_rule(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float, t2: float, rule: str,
                   mb: pd.DataFrame | None = None) -> dict:
     allow = mexit = None
-    if rule.endswith("_m") or rule.endswith("_mx"):
-        allow = market_fn(mb, side)
-        if rule.endswith("_mx") and allow is not None:
-            mexit = (lambda f: (lambda hm: not f(hm)))(allow)
-        rule = rule.split("_")[0]
+    parts = rule.split("_"); rule, flags = parts[0], parts[1:]
+    checks = []
+    if "m" in flags or "mx" in flags:
+        f = market_fn(mb, side)
+        if f is not None:
+            checks.append(f)
+            if "mx" in flags:
+                mexit = (lambda g: (lambda hm: not g(hm)))(f)
+    for k in ("vw", "op"):
+        if k in flags:
+            f = stock_fn(bars, side, k)
+            if f is not None:
+                checks.append(f)
+    if checks:
+        allow = (lambda cs_: (lambda hm: all(c(hm) for c in cs_)))(checks)
     if rule == "open" or bars.empty:
         return simulate(bars, side, entry, stop, t1, t2, allow, mexit)
     pre, post = bars[bars["hm"] < "09:15"], bars[bars["hm"] >= "09:15"].reset_index(drop=True)
