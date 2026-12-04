@@ -1,0 +1,50 @@
+name: 回測
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "回測最近幾個交易日"
+        default: "3"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: screener
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TZ: Asia/Taipei
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安裝套件
+        run: pip install requests pandas tabulate
+
+      - name: 還原資料快取
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: twse-cache-${{ github.run_id }}
+          restore-keys: twse-cache-
+
+      - name: 執行回測
+        run: python backtest.py --days ${{ inputs.days }}
+
+      - name: 推送結果
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase --autostash || true
+          git add docs/backtest.md docs/data/backtest.json
+          git commit -m "回測結果 $(date +'%Y-%m-%d %H:%M')" || echo "沒有變更"
+          git push
