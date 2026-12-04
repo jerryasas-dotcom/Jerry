@@ -142,21 +142,28 @@ def intraday(sym: str, date: str) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def simulate(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float, t2: float) -> dict:
-    """回傳 {result, fill, exit_pnl%, time, hit_t1, hit_t2, mfe%, mae%}"""
+def simulate(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float, t2: float,
+             allow=None, mexit=None) -> dict:
+    """回傳 {result, fill, exit_pnl%, time, hit_t1, hit_t2, mfe%, mae%}
+    allow(hm)：該時間點大盤條件是否允許進場；mexit(hm)：持有中大盤轉向就出場（都只用該時間之前已完成的 K 棒）"""
     if bars.empty:
         return {"result": "無資料"}
     sgn = 1 if side == "long" else -1
     fill = None
+    blocked = False
     for i, b in bars.iterrows():
         trig = b["h"] >= entry if side == "long" else b["l"] <= entry
-        if fill is None:
-            if not trig:
-                continue
-            gap = (b["o"] > entry) if side == "long" else (b["o"] < entry)
-            fill = b["o"] if gap else entry
-            t_in, i_in = b["hm"], i
+        if not trig:
+            continue
+        if allow is not None and not allow(b["hm"]):
+            blocked = True
+            continue
+        gap = (b["o"] > entry) if side == "long" else (b["o"] < entry)
+        fill = b["o"] if gap else entry
+        t_in, i_in = b["hm"], i
         break
+    if fill is None and blocked:
+        return {"result": "大盤不配合不進場"}
     if fill is None:
         hi, lo = bars["h"].max(), bars["l"].min()
         near = (entry - hi) / entry * 100 if side == "long" else (lo - entry) / entry * 100
@@ -169,6 +176,11 @@ def simulate(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float
     best = worst = fill
     t_out = None
     for j, (_, b) in enumerate(rest.iterrows()):
+        if j > 0 and mexit is not None and mexit(b["hm"]):  # 大盤翻到開盤價另一邊 → 這根 K 棒開盤出場
+            pnl_parts.append((0.5 if half_done else 1.0, b["o"]))
+            res = "大盤轉向出場"; t_out = b["hm"]
+            worst = min(worst, b["o"]) if side == "long" else max(worst, b["o"])
+            break
         first = j == 0 and fill == entry  # 進場那根 K 棒：低點可能發生在突破之前，用收盤判斷是否真的跌回停損
         lo_, hi_ = (b["c"] if first and side == "long" else b["l"]), (b["c"] if first and side == "short" else b["h"])
         best = max(best, b["h"]) if side == "long" else min(best, b["l"])
@@ -211,12 +223,36 @@ def tick(p: float) -> float:
 
 
 RULES = {"open": "原規則（09:00 起突破就進場）", "0915": "09:15 後才進場",
-         "orb": "09:15 後＋突破開盤 15 分鐘高點（空：跌破低點）"}
+         "orb": "09:15 後＋突破開盤 15 分鐘高點（空：跌破低點）",
+         "0915_m": "09:15 後＋大盤濾網",
+         "orb_m": "開盤區間突破＋大盤濾網",
+         "orb_mx": "開盤區間突破＋大盤濾網＋大盤轉向出場"}
 
 
-def simulate_rule(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float, t2: float, rule: str) -> dict:
+def market_fn(mb: pd.DataFrame, side: str):
+    """大盤濾網：在 hm 這根 K 棒開始前，加權指數最後一根已完成 K 棒收盤 > 當日開盤（做多）／ < 開盤（做空）"""
+    if mb is None or mb.empty:
+        return None
+    o0 = float(mb["o"].iloc[0]); hms = list(mb["hm"]); cs = list(mb["c"])
+
+    def ok(hm):
+        prev = [c for h, c in zip(hms, cs) if h < hm]
+        if not prev:
+            return True
+        return prev[-1] > o0 if side == "long" else prev[-1] < o0
+    return ok
+
+
+def simulate_rule(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float, t2: float, rule: str,
+                  mb: pd.DataFrame | None = None) -> dict:
+    allow = mexit = None
+    if rule.endswith("_m") or rule.endswith("_mx"):
+        allow = market_fn(mb, side)
+        if rule.endswith("_mx") and allow is not None:
+            mexit = (lambda f: (lambda hm: not f(hm)))(allow)
+        rule = rule.split("_")[0]
     if rule == "open" or bars.empty:
-        return simulate(bars, side, entry, stop, t1, t2)
+        return simulate(bars, side, entry, stop, t1, t2, allow, mexit)
     pre, post = bars[bars["hm"] < "09:15"], bars[bars["hm"] >= "09:15"].reset_index(drop=True)
     e = entry
     if rule == "orb" and not pre.empty:
@@ -227,7 +263,7 @@ def simulate_rule(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: 
         # 進場價被墊高（壓低）到已經越過停損另一側時，原本的停損就不合理，視為不進場
         if (side == "long" and e <= stop) or (side == "short" and e >= stop):
             return {"result": "未觸發"}
-    res = simulate(post, side, e, stop, t1, t2)
+    res = simulate(post, side, e, stop, t1, t2, allow, mexit)
     res["entry_used"] = e
     return res
 
@@ -331,7 +367,9 @@ def main():
                      "us": {s: ret_before(us[s], d) for s in ["^IXIC", "^GSPC", "^DJI"]}})
 
         syms = [c + (".TWO" if mkt.get(c) == "otc" else ".TW") for c in list(L["代號"]) + list(S["代號"])]
-        yahoo_many(syms, INTRA_RANGE, "5m")  # 一次批次抓好
+        yahoo_many(syms + ["^TWII"], INTRA_RANGE, "5m")  # 一次批次抓好
+        mb = intraday("^TWII", d)
+        print(f"   {d} 加權指數 5 分 K：{len(mb)} 根")
         for side, T, ecol, scol in [("long", L, "突破進場", "突破停損"), ("short", S, "跌破放空", "空單停損")]:
             for rank, r in enumerate(T.to_dict("records"), 1):
                 code = r["代號"]
@@ -342,8 +380,8 @@ def main():
                 if not bars.empty and abs(bars["o"].iloc[0] / r["收"] - 1) > 0.11:
                     res = {"result": "資料異常"}  # 開盤價超出漲跌幅，代表抓到的不是同一檔或資料有誤
                 else:
-                    res = simulate_rule(bars, side, r[ecol], r[scol], r["目標1"], r["目標2"], a.rule)
-                    res["v"] = {k: {kk: vv for kk, vv in simulate_rule(bars, side, r[ecol], r[scol], r["目標1"], r["目標2"], k).items()
+                    res = simulate_rule(bars, side, r[ecol], r[scol], r["目標1"], r["目標2"], a.rule, mb)
+                    res["v"] = {k: {kk: vv for kk, vv in simulate_rule(bars, side, r[ecol], r[scol], r["目標1"], r["目標2"], k, mb).items()
                                     if kk in ("result", "pnl%", "net%", "in")} for k in RULES}
                 adj = 0
                 if bias is not None:
@@ -358,7 +396,7 @@ def main():
 
     def stats(x: pd.DataFrame) -> dict:
         n = len(x)
-        trig = x[x["result"].isin(["停損", "目標1後保本出場", "目標2", "目標1＋收盤出場", "收盤出場"])]
+        trig = x[x["result"].isin(["停損", "目標1後保本出場", "目標2", "目標1＋收盤出場", "收盤出場", "大盤轉向出場"])]
         if not len(trig):
             return {"n": n, "trig": 0}
         win = trig["pnl%"] > 0
@@ -393,7 +431,7 @@ def main():
         md.append(f"| {x['date']} | {f(p['台指期夜盤'])} | {f(p['費城半導體'])} | {f(p['台積電ADR'])} | {f(p['那斯達克期貨'])} | "
                   f"{'—' if x['bias'] is None else x['bias']} | {x['label'] or '—'} | {f(x['twii_gap%'])} | {f(x['twii_chg%'])} | "
                   f"{yn(x['hit_open'])} | {yn(x['hit_close'])} |")
-    TRIG = ["停損", "目標1後保本出場", "目標2", "目標1＋收盤出場", "收盤出場"]
+    TRIG = ["停損", "目標1後保本出場", "目標2", "目標1＋收盤出場", "收盤出場", "大盤轉向出場"]
     md += ["", "## 進場時間規則比較", "", f"明細與下方統計採用：**{RULES[a.rule]}**", "",
            "| 方向 | 規則 | 進場筆數 | 勝率 | 停損率 | 平均（扣成本） | 合計（扣成本） | 各日合計 |", "|---|---|---|---|---|---|---|---|"]
     comp = {}
