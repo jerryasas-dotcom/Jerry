@@ -162,6 +162,8 @@ def simulate(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float
         near = (entry - hi) / entry * 100 if side == "long" else (lo - entry) / entry * 100
         return {"result": "未觸發", "near%": round(float(near), 2)}
 
+    if (side == "long" and fill >= t1) or (side == "short" and fill <= t1):
+        return {"result": "跳空過目標1不追", "gap%": round(float((fill / entry - 1) * 100 * sgn), 2)}
     rest = bars.iloc[i_in:]
     half_done, stop_now, pnl_parts, res = False, stop, [], None
     best = worst = fill
