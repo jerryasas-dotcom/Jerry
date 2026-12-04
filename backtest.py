@@ -102,8 +102,32 @@ def _frame(x: dict) -> pd.DataFrame:
 
 
 def daily(sym: str, rng: str = "3mo") -> pd.DataFrame:
-    df = _frame(yahoo_many([sym], rng, "1d").get(sym))
+    x = dict(yahoo_many([sym], rng, "1d").get(sym) or {})
+    if x.get("c") and x["c"][-1] is None and x.get("p"):  # 最後一根日 K 還沒定案時用最新價補
+        for k in ("o", "h", "l", "c"):
+            x[k] = list(x[k]); x[k][-1] = x[k][-1] if x[k][-1] is not None else x["p"]
+    df = _frame(x)
     return df.drop_duplicates("date", keep="last").reset_index(drop=True)
+
+
+def twii_twse(months: int = 3) -> pd.DataFrame:
+    """加權指數日線（證交所 MI_5MINS_HIST，官方資料）"""
+    rows, today = [], dt.datetime.now(TZ).date()
+    for k in range(months - 1, -1, -1):
+        y, m = today.year, today.month - k
+        while m <= 0:
+            y, m = y - 1, m + 12
+        try:
+            r = requests.get("https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST",
+                             params={"date": f"{y}{m:02d}01", "response": "json"}, headers=UA, timeout=30)
+            for d_, o_, h_, l_, c_ in (r.json().get("data") or []):
+                yy, mm, dd = d_.strip().split("/")
+                f_ = lambda v: float(str(v).replace(",", ""))
+                rows.append({"date": f"{int(yy) + 1911}{int(mm):02d}{int(dd):02d}", "o": f_(o_), "h": f_(h_), "l": f_(l_), "c": f_(c_)})
+        except Exception as e:
+            print("證交所加權指數抓取失敗：", y, m, e)
+        time.sleep(1)
+    return pd.DataFrame(rows).drop_duplicates("date").sort_values("date").reset_index(drop=True) if rows else pd.DataFrame()
 
 
 INTRA_RANGE = "5d"
@@ -226,7 +250,9 @@ def main():
     global INTRA_RANGE
     INTRA_RANGE = "5d" if a.days <= 4 else "1mo"
     print("報價來源：", PROXY or "Yahoo 直連")
-    tw = daily("^TWII")
+    tw = twii_twse()
+    if tw.empty:
+        tw = daily("^TWII")
     if tw.empty:
         raise SystemExit("抓不到加權指數日線，請確認 Cloudflare Worker 是否正常")
     today = dt.datetime.now(TZ).strftime("%Y%m%d")
@@ -244,8 +270,14 @@ def main():
         if not (OUT / f"{sig}_多方候選_點位.csv").exists():
             print(f"== 用 {sig} 收盤資料重跑選股")
             subprocess.run([sys.executable, str(HERE / "daytrade_screener.py"), "--date", sig], check=False)
-        L = pd.read_csv(OUT / f"{sig}_多方候選_點位.csv", dtype={"代號": str}, encoding="utf-8-sig")
-        S = pd.read_csv(OUT / f"{sig}_空方候選_點位.csv", dtype={"代號": str}, encoding="utf-8-sig")
+        def rd(p_):
+            try:
+                return pd.read_csv(p_, dtype={"代號": str}, encoding="utf-8-sig")
+            except Exception:  # 當天沒有候選（空檔案）
+                return pd.DataFrame(columns=["代號"])
+        L = rd(OUT / f"{sig}_多方候選_點位.csv")
+        S = rd(OUT / f"{sig}_空方候選_點位.csv")
+        print(f"   {sig} → {d}：多方 {len(L)} 檔、空方 {len(S)} 檔")
         allp = OUT / f"{sig}_全部個股.csv"
         mkt = {}
         if allp.exists():
@@ -307,7 +339,7 @@ def main():
 
     summary = {}
     for side in ["long", "short"]:
-        X = T[T["side"] == side]
+        X = T[T["side"] == side] if len(T) else pd.DataFrame(columns=["side", "rank", "date", "adj_score", "result"])
         summary[side] = {"all": stats(X), "top10": stats(X[X["rank"] <= 10]),
                          "top10_adj": stats(X.sort_values("adj_score", ascending=False).groupby("date").head(10)),
                          "by_day": {d: stats(X[X["date"] == d]) for d in X["date"].unique()}}
