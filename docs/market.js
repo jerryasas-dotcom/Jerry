@@ -215,7 +215,7 @@
         if (z && o && lastTs && (!bars.length || bars[bars.length - 1].t !== lastTs)) bars.push({ t: lastTs, o, h: hh, l: ll, c: z });
         drawCandles(el, bars, k.g || 28800);
       } else {
-        drawLine(el, M.tw || {}, n(t00.y) || (M.tw && M.tw.pc));
+        drawLine(el, M.tw || {}, (M.tw && M.tw.pc) || n(t00.y));
       }
     } else {
       box.querySelector('#moSeg').style.display = 'none';
@@ -232,7 +232,9 @@
     const C = box.querySelector('#moCards'), R = box.querySelector('#moRows');
     if (M.tab === 'tw') {
       const t = M.spot['t00'] || {}, o = M.spot['o00'] || {};
-      const tz = n(t.z), ty = n(t.y), oz = n(o.z), oy = n(o.y);
+      let tz = n(t.z), ty = n(t.y), oz = n(o.z), oy = n(o.y);
+      if (tz == null && M.tw && M.tw.p) { tz = M.tw.p; ty = M.tw.pc; }  // 盤前：顯示前一交易日收盤
+      if (oz == null && oy) { oz = oy; oy = null; }
       const night = txf('1'), day = txf('0');
       const nightLive = night && n(night.last) != null;
       const F = nightLive ? night : day;
