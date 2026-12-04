@@ -39,39 +39,83 @@ COST = 0.1425 * 2 * 0.6 + 0.15  # %
 TECH = {"半導體業", "電子零組件業", "電腦及週邊設備業", "光電業", "通信網路業", "其他電子業", "電子通路業", "資訊服務業", "數位雲端"}
 
 
-def yahoo(sym: str, **params) -> dict | None:
-    for i in range(3):
-        try:
-            r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}", params=params, headers=UA, timeout=20)
-            if r.status_code == 200:
-                res = r.json()["chart"]["result"]
-                return res[0] if res else None
-        except Exception:
-            pass
-        time.sleep(1.5 * (i + 1))
-    return None
+def _proxy() -> str:
+    try:
+        import re
+        m = re.search(r'^\s*QUOTE_PROXY:\s*"([^"]*)"', (DOCS / "config.js").read_text(encoding="utf-8"), re.M)
+        return m.group(1).rstrip("/") if m and m.group(1) else "https://chonglang-quotes.jerryasas.workers.dev"
+    except Exception:
+        return ""
+
+
+PROXY = _proxy()
+_CACHE: dict = {}
+
+
+def yahoo_many(syms: list[str], rng: str, itv: str) -> dict:
+    """經由自己的 Cloudflare Worker 抓 Yahoo（GitHub 主機直接連 Yahoo 會被擋）。回傳 {sym: {...}}"""
+    out, need = {}, []
+    for s_ in syms:
+        k = (s_, rng, itv)
+        if k in _CACHE:
+            out[s_] = _CACHE[k]
+        else:
+            need.append(s_)
+    for i in range(0, len(need), 12):
+        batch = need[i:i + 12]
+        for t in range(3):
+            try:
+                if PROXY:
+                    r = requests.get(PROXY + "/", params={"yahoo": ",".join(batch), "range": rng, "interval": itv},
+                                     headers=UA, timeout=30)
+                    d = r.json()
+                else:
+                    d = {}
+                    for s_ in batch:
+                        rr = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{s_}",
+                                          params={"range": rng, "interval": itv}, headers=UA, timeout=20).json()
+                        x = rr["chart"]["result"][0]; q = x["indicators"]["quote"][0]
+                        d[s_] = {"g": x["meta"].get("gmtoffset", 0), "ts": x.get("timestamp") or [],
+                                 "o": q["open"], "h": q["high"], "l": q["low"], "c": q["close"]}
+                break
+            except Exception as e:
+                print("Yahoo 抓取失敗，重試：", batch[:3], e)
+                d = {}
+                time.sleep(2 * (t + 1))
+        for s_ in batch:
+            v = d.get(s_) or {}
+            _CACHE[(s_, rng, itv)] = v
+            out[s_] = v
+        time.sleep(0.5)
+    return out
+
+
+def _frame(x: dict) -> pd.DataFrame:
+    if not x or not x.get("ts"):
+        return pd.DataFrame(columns=["t", "o", "h", "l", "c", "date", "hm"])
+    df = pd.DataFrame({"t": x["ts"], "o": x["o"], "h": x["h"], "l": x["l"], "c": x["c"]}).dropna()
+    g = x.get("g") or 0
+    loc = [dt.datetime.fromtimestamp(t + g, dt.timezone.utc) for t in df["t"]]
+    df["date"] = [d.strftime("%Y%m%d") for d in loc]
+    df["hm"] = [dt.datetime.fromtimestamp(t, TZ).strftime("%H:%M") for t in df["t"]]
+    return df
 
 
 def daily(sym: str, rng: str = "3mo") -> pd.DataFrame:
-    x = yahoo(sym, range=rng, interval="1d")
-    if not x or not x.get("timestamp"):
-        return pd.DataFrame()
-    q = x["indicators"]["quote"][0]
-    g = x["meta"].get("gmtoffset", 0)
-    df = pd.DataFrame({"t": x["timestamp"], "o": q["open"], "h": q["high"], "l": q["low"], "c": q["close"]}).dropna()
-    df["date"] = [dt.datetime.fromtimestamp(t + g, dt.timezone.utc).strftime("%Y%m%d") for t in df["t"]]
+    df = _frame(yahoo_many([sym], rng, "1d").get(sym))
     return df.drop_duplicates("date", keep="last").reset_index(drop=True)
 
 
+INTRA_RANGE = "5d"
+
+
 def intraday(sym: str, date: str) -> pd.DataFrame:
-    d0 = dt.datetime.strptime(date, "%Y%m%d").replace(tzinfo=TZ)
-    x = yahoo(sym, period1=int(d0.timestamp()), period2=int((d0 + dt.timedelta(days=1)).timestamp()), interval="5m")
-    if not x or not x.get("timestamp"):
-        return pd.DataFrame()
-    q = x["indicators"]["quote"][0]
-    df = pd.DataFrame({"t": x["timestamp"], "o": q["open"], "h": q["high"], "l": q["low"], "c": q["close"]}).dropna()
-    df["hm"] = [dt.datetime.fromtimestamp(t, TZ).strftime("%H:%M") for t in df["t"]]
-    return df[(df["hm"] >= "09:00") & (df["hm"] <= "13:25")].reset_index(drop=True)
+    df = _frame(yahoo_many([sym], INTRA_RANGE, "5m").get(sym))
+    if df.empty:
+        return df
+    df["date"] = [dt.datetime.fromtimestamp(t, TZ).strftime("%Y%m%d") for t in df["t"]]
+    df = df[(df["date"] == date) & (df["hm"] >= "09:00") & (df["hm"] <= "13:25")]
+    return df.reset_index(drop=True)
 
 
 def simulate(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float, t2: float) -> dict:
@@ -179,7 +223,12 @@ def main():
     ap.add_argument("--days", type=int, default=3)
     a = ap.parse_args()
 
+    global INTRA_RANGE
+    INTRA_RANGE = "5d" if a.days <= 4 else "1mo"
+    print("報價來源：", PROXY or "Yahoo 直連")
     tw = daily("^TWII")
+    if tw.empty:
+        raise SystemExit("抓不到加權指數日線，請確認 Cloudflare Worker 是否正常")
     today = dt.datetime.now(TZ).strftime("%Y%m%d")
     dates = [d for d in tw["date"] if d <= today]
     if dt.datetime.now(TZ).strftime("%H%M") < "1330" and dates and dates[-1] == today:
@@ -220,6 +269,8 @@ def main():
                      "twii_gap%": gap, "twii_chg%": chg, "hit_open": hit_open, "hit_close": hit_close,
                      "us": {s: ret_before(us[s], d) for s in ["^IXIC", "^GSPC", "^DJI"]}})
 
+        syms = [c + (".TWO" if mkt.get(c) == "otc" else ".TW") for c in list(L["代號"]) + list(S["代號"])]
+        yahoo_many(syms, INTRA_RANGE, "5m")  # 一次批次抓好
         for side, T, ecol, scol in [("long", L, "突破進場", "突破停損"), ("short", S, "跌破放空", "空單停損")]:
             for rank, r in enumerate(T.to_dict("records"), 1):
                 code = r["代號"]
@@ -227,7 +278,10 @@ def main():
                 bars = intraday(sym, d)
                 if bars.empty and sym.endswith(".TW"):
                     bars = intraday(code + ".TWO", d)
-                res = simulate(bars, side, r[ecol], r[scol], r["目標1"], r["目標2"])
+                if not bars.empty and abs(bars["o"].iloc[0] / r["收"] - 1) > 0.11:
+                    res = {"result": "資料異常"}  # 開盤價超出漲跌幅，代表抓到的不是同一檔或資料有誤
+                else:
+                    res = simulate(bars, side, r[ecol], r[scol], r["目標1"], r["目標2"])
                 adj = 0
                 if bias is not None:
                     pts = max(-3, min(3, bias * 1.5))
@@ -235,7 +289,6 @@ def main():
                 trades.append({"date": d, "side": side, "rank": rank, "code": code, "name": r["名稱"], "ind": r["產業"],
                                "score": r["評分"], "adj_score": round(r["評分"] + adj, 2), "entry": r[ecol], "stop": r[scol],
                                "t1": r["目標1"], "t2": r["目標2"], "type": r.get("放空類型", ""), **res})
-                time.sleep(0.25)
 
     # ---- 統計
     T = pd.DataFrame(trades)
