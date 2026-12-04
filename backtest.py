@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+回測：用「前一交易日收盤」跑出的候選名單與點位，對照「當天」實際 5 分鐘走勢，
+檢查突破／跌破有沒有觸發、先碰目標還是先碰停損，以及盤前情境（夜盤＋美股）是否猜對開盤方向。
+
+  python3 backtest.py --days 3        # 回測最近 3 個交易日
+結果寫到 docs/backtest.md 與 docs/data/backtest.json（網站與 GitHub 上都看得到）。
+
+交易規則（與網站點位一致）：
+  多方：盤中價格 ≥ 突破進場 才進場（開盤就跳空在進場價之上，以開盤價成交）。
+        之後先碰 突破停損 → 停損；先碰 目標1 → 一半出場、剩下停損移到進場價，續抱看 目標2；
+        13:25 前都沒碰到 → 以最後一根 K 棒收盤價出場。
+  空方：鏡像（跌破放空進場、空單停損、目標1/目標2）。
+  同一根 5 分 K 同時碰到停損與目標時，保守假設先停損。
+  成本：手續費 0.1425%×2×6 折 + 當沖證交稅 0.15% ≈ 0.32%。
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import io
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pandas as pd
+import requests
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE / "output"
+DOCS = HERE / "docs"
+TZ = dt.timezone(dt.timedelta(hours=8))
+UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120 Safari/537.36"}
+COST = 0.1425 * 2 * 0.6 + 0.15  # %
+TECH = {"半導體業", "電子零組件業", "電腦及週邊設備業", "光電業", "通信網路業", "其他電子業", "電子通路業", "資訊服務業", "數位雲端"}
+
+
+def yahoo(sym: str, **params) -> dict | None:
+    for i in range(3):
+        try:
+            r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}", params=params, headers=UA, timeout=20)
+            if r.status_code == 200:
+                res = r.json()["chart"]["result"]
+                return res[0] if res else None
+        except Exception:
+            pass
+        time.sleep(1.5 * (i + 1))
+    return None
+
+
+def daily(sym: str, rng: str = "3mo") -> pd.DataFrame:
+    x = yahoo(sym, range=rng, interval="1d")
+    if not x or not x.get("timestamp"):
+        return pd.DataFrame()
+    q = x["indicators"]["quote"][0]
+    g = x["meta"].get("gmtoffset", 0)
+    df = pd.DataFrame({"t": x["timestamp"], "o": q["open"], "h": q["high"], "l": q["low"], "c": q["close"]}).dropna()
+    df["date"] = [dt.datetime.fromtimestamp(t + g, dt.timezone.utc).strftime("%Y%m%d") for t in df["t"]]
+    return df.drop_duplicates("date", keep="last").reset_index(drop=True)
+
+
+def intraday(sym: str, date: str) -> pd.DataFrame:
+    d0 = dt.datetime.strptime(date, "%Y%m%d").replace(tzinfo=TZ)
+    x = yahoo(sym, period1=int(d0.timestamp()), period2=int((d0 + dt.timedelta(days=1)).timestamp()), interval="5m")
+    if not x or not x.get("timestamp"):
+        return pd.DataFrame()
+    q = x["indicators"]["quote"][0]
+    df = pd.DataFrame({"t": x["timestamp"], "o": q["open"], "h": q["high"], "l": q["low"], "c": q["close"]}).dropna()
+    df["hm"] = [dt.datetime.fromtimestamp(t, TZ).strftime("%H:%M") for t in df["t"]]
+    return df[(df["hm"] >= "09:00") & (df["hm"] <= "13:25")].reset_index(drop=True)
+
+
+def simulate(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float, t2: float) -> dict:
+    """回傳 {result, fill, exit_pnl%, time, hit_t1, hit_t2, mfe%, mae%}"""
+    if bars.empty:
+        return {"result": "無資料"}
+    sgn = 1 if side == "long" else -1
+    fill = None
+    for i, b in bars.iterrows():
+        trig = b["h"] >= entry if side == "long" else b["l"] <= entry
+        if fill is None:
+            if not trig:
+                continue
+            gap = (b["o"] > entry) if side == "long" else (b["o"] < entry)
+            fill = b["o"] if gap else entry
+            t_in, i_in = b["hm"], i
+        break
+    if fill is None:
+        hi, lo = bars["h"].max(), bars["l"].min()
+        near = (entry - hi) / entry * 100 if side == "long" else (lo - entry) / entry * 100
+        return {"result": "未觸發", "near%": round(float(near), 2)}
+
+    rest = bars.iloc[i_in:]
+    half_done, stop_now, pnl_parts, res = False, stop, [], None
+    best = worst = fill
+    t_out = None
+    for j, (_, b) in enumerate(rest.iterrows()):
+        first = j == 0 and fill == entry  # 進場那根 K 棒：低點可能發生在突破之前，用收盤判斷是否真的跌回停損
+        lo_, hi_ = (b["c"] if first and side == "long" else b["l"]), (b["c"] if first and side == "short" else b["h"])
+        best = max(best, b["h"]) if side == "long" else min(best, b["l"])
+        worst = min(worst, lo_) if side == "long" else max(worst, hi_)
+        hit_stop = lo_ <= stop_now if side == "long" else hi_ >= stop_now
+        hit_t1 = b["h"] >= t1 if side == "long" else b["l"] <= t1
+        hit_t2 = b["h"] >= t2 if side == "long" else b["l"] <= t2
+        if hit_stop:  # 同根 K 棒保守先算停損
+            px = stop_now
+            if not half_done:
+                pnl_parts = [(1.0, px)]
+                res = "停損"
+            else:
+                pnl_parts.append((0.5, px))
+                res = "目標1後保本出場"
+            t_out = b["hm"]
+            break
+        if not half_done and hit_t1:
+            half_done = True
+            pnl_parts.append((0.5, t1))
+            stop_now = fill
+            if hit_t2:
+                pnl_parts.append((0.5, t2)); res = "目標2"; t_out = b["hm"]; break
+            continue
+        if half_done and hit_t2:
+            pnl_parts.append((0.5, t2)); res = "目標2"; t_out = b["hm"]; break
+    if res is None:
+        last = rest.iloc[-1]["c"]
+        pnl_parts.append((0.5 if half_done else 1.0, last))
+        res = "目標1＋收盤出場" if half_done else "收盤出場"
+        t_out = "13:25"
+    pnl = sum(w * (px / fill - 1) * 100 * sgn for w, px in pnl_parts)
+    return {"result": res, "fill": round(float(fill), 2), "in": t_in, "out": t_out,
+            "pnl%": round(float(pnl), 2), "net%": round(float(pnl) - COST, 2),
+            "mfe%": round((best / fill - 1) * 100 * sgn, 2), "mae%": round((worst / fill - 1) * 100 * sgn, 2)}
+
+
+def taifex_night(start: str, end: str) -> dict:
+    """{交易日: 夜盤漲跌%}（期交所把 15:00 開始的夜盤歸到下一個交易日）"""
+    try:
+        r = requests.post("https://www.taifex.com.tw/cht/3/futDataDown", headers=UA, timeout=30, data={
+            "down_type": "1", "commodity_id": "TX", "commodity_id2": "",
+            "queryStartDate": f"{start[:4]}/{start[4:6]}/{start[6:]}", "queryEndDate": f"{end[:4]}/{end[4:6]}/{end[6:]}"})
+        df = pd.read_csv(io.StringIO(r.content.decode("big5", errors="ignore")), index_col=False)
+        df.columns = [c.strip() for c in df.columns]
+        df = df[df["到期月份(週別)"].astype(str).str.strip().str.fullmatch(r"\d{6}")]
+        df["交易日期"] = df["交易日期"].astype(str).str.replace("/", "")
+        df["收盤價"] = pd.to_numeric(df["收盤價"], errors="coerce")
+        out = {}
+        dates = sorted(df["交易日期"].unique())
+        for i, d in enumerate(dates):
+            x = df[df["交易日期"] == d]
+            near = x["到期月份(週別)"].astype(str).str.strip().min()
+            night = x[(x["交易時段"].astype(str).str.strip() == "盤後") & (x["到期月份(週別)"].astype(str).str.strip() == near)]
+            if night.empty or i == 0:
+                continue
+            p = df[(df["交易日期"] == dates[i - 1]) & (df["交易時段"].astype(str).str.strip() == "一般")
+                   & (df["到期月份(週別)"].astype(str).str.strip() == near)]
+            if p.empty:
+                continue
+            out[d] = round((night["收盤價"].iloc[0] / p["收盤價"].iloc[0] - 1) * 100, 2)
+        return out
+    except Exception as e:
+        print("期交所夜盤資料抓取失敗：", e)
+        return {}
+
+
+def ret_before(df: pd.DataFrame, date: str) -> float | None:
+    """美股：台股交易日 date 之前最後一個美股交易日的漲跌%"""
+    x = df[df["date"] < date]
+    if len(x) < 2:
+        return None
+    return round((x["c"].iloc[-1] / x["c"].iloc[-2] - 1) * 100, 2)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--days", type=int, default=3)
+    a = ap.parse_args()
+
+    tw = daily("^TWII")
+    today = dt.datetime.now(TZ).strftime("%Y%m%d")
+    dates = [d for d in tw["date"] if d <= today]
+    if dt.datetime.now(TZ).strftime("%H%M") < "1330" and dates and dates[-1] == today:
+        dates = dates[:-1]  # 今天還沒收盤
+    pairs = [(dates[i - 1], dates[i]) for i in range(len(dates) - a.days, len(dates))]
+    print("回測日：", pairs)
+
+    us = {s: daily(s) for s in ["^SOX", "TSM", "NQ=F", "^IXIC", "^GSPC", "^DJI"]}
+    night = taifex_night(pairs[0][0], pairs[-1][1])
+
+    days, trades = [], []
+    for sig, d in pairs:
+        if not (OUT / f"{sig}_多方候選_點位.csv").exists():
+            print(f"== 用 {sig} 收盤資料重跑選股")
+            subprocess.run([sys.executable, str(HERE / "daytrade_screener.py"), "--date", sig], check=False)
+        L = pd.read_csv(OUT / f"{sig}_多方候選_點位.csv", dtype={"代號": str}, encoding="utf-8-sig")
+        S = pd.read_csv(OUT / f"{sig}_空方候選_點位.csv", dtype={"代號": str}, encoding="utf-8-sig")
+        allp = OUT / f"{sig}_全部個股.csv"
+        mkt = {}
+        if allp.exists():
+            A = pd.read_csv(allp, dtype={"code": str}, encoding="utf-8-sig")
+            mkt = dict(zip(A["code"], A["market"]))
+
+        # 盤前情境
+        parts = {"台指期夜盤": night.get(d), "費城半導體": ret_before(us["^SOX"], d),
+                 "台積電ADR": ret_before(us["TSM"], d), "那斯達克期貨": ret_before(us["NQ=F"], d)}
+        w = {"台指期夜盤": 0.45, "費城半導體": 0.2, "台積電ADR": 0.2, "那斯達克期貨": 0.15}
+        ok = {k: v for k, v in parts.items() if v is not None}
+        bias = round(sum(v * w[k] for k, v in ok.items()) / sum(w[k] for k in ok), 2) if ok else None
+        label = None if bias is None else ("偏多" if bias >= 0.5 else "偏空" if bias <= -0.5 else "中性")
+        row = tw[tw["date"] == d].iloc[0]
+        prev = tw[tw["date"] < d].iloc[-1]
+        gap = round((row["o"] / prev["c"] - 1) * 100, 2)
+        chg = round((row["c"] / prev["c"] - 1) * 100, 2)
+        hit_open = None if label in (None, "中性") else ((gap > 0) == (label == "偏多"))
+        hit_close = None if label in (None, "中性") else ((chg > 0) == (label == "偏多"))
+        days.append({"signal": sig, "date": d, "parts": parts, "bias": bias, "label": label,
+                     "twii_gap%": gap, "twii_chg%": chg, "hit_open": hit_open, "hit_close": hit_close,
+                     "us": {s: ret_before(us[s], d) for s in ["^IXIC", "^GSPC", "^DJI"]}})
+
+        for side, T, ecol, scol in [("long", L, "突破進場", "突破停損"), ("short", S, "跌破放空", "空單停損")]:
+            for rank, r in enumerate(T.to_dict("records"), 1):
+                code = r["代號"]
+                sym = code + (".TWO" if mkt.get(code) == "otc" else ".TW")
+                bars = intraday(sym, d)
+                if bars.empty and sym.endswith(".TW"):
+                    bars = intraday(code + ".TWO", d)
+                res = simulate(bars, side, r[ecol], r[scol], r["目標1"], r["目標2"])
+                adj = 0
+                if bias is not None:
+                    pts = max(-3, min(3, bias * 1.5))
+                    adj = round((1 if side == "long" else -1) * pts * (1 if r["產業"] in TECH else 0.5), 2)
+                trades.append({"date": d, "side": side, "rank": rank, "code": code, "name": r["名稱"], "ind": r["產業"],
+                               "score": r["評分"], "adj_score": round(r["評分"] + adj, 2), "entry": r[ecol], "stop": r[scol],
+                               "t1": r["目標1"], "t2": r["目標2"], "type": r.get("放空類型", ""), **res})
+                time.sleep(0.25)
+
+    # ---- 統計
+    T = pd.DataFrame(trades)
+
+    def stats(x: pd.DataFrame) -> dict:
+        n = len(x)
+        trig = x[x["result"].isin(["停損", "目標1後保本出場", "目標2", "目標1＋收盤出場", "收盤出場"])]
+        if not len(trig):
+            return {"n": n, "trig": 0}
+        win = trig["pnl%"] > 0
+        t1 = trig["result"].isin(["目標1後保本出場", "目標2", "目標1＋收盤出場"])
+        return {"n": n, "trig": len(trig), "trig_rate": round(len(trig) / n * 100, 1),
+                "t1_rate": round(t1.mean() * 100, 1), "stop_rate": round((trig["result"] == "停損").mean() * 100, 1),
+                "win_rate": round(win.mean() * 100, 1), "avg_pnl": round(trig["pnl%"].mean(), 2),
+                "avg_net": round(trig["net%"].mean(), 2), "sum_net": round(trig["net%"].sum(), 2)}
+
+    summary = {}
+    for side in ["long", "short"]:
+        X = T[T["side"] == side]
+        summary[side] = {"all": stats(X), "top10": stats(X[X["rank"] <= 10]),
+                         "top10_adj": stats(X.sort_values("adj_score", ascending=False).groupby("date").head(10)),
+                         "by_day": {d: stats(X[X["date"] == d]) for d in X["date"].unique()}}
+
+    payload = {"generated": dt.datetime.now(TZ).strftime("%Y-%m-%d %H:%M"), "cost%": round(COST, 3),
+               "days": days, "summary": summary, "trades": trades}
+    (DOCS / "data").mkdir(parents=True, exist_ok=True)
+    (DOCS / "data" / "backtest.json").write_text(json.dumps(payload, ensure_ascii=False, default=lambda o: o.item() if hasattr(o, "item") else str(o)), encoding="utf-8")
+
+    # ---- Markdown 報告
+    md = [f"# 沖浪模型回測（最近 {a.days} 個交易日）", "",
+          f"產生時間 {payload['generated']}；成本以 {COST:.2f}% 計（手續費 6 折＋當沖稅）。", "",
+          "## 盤前情境 vs 實際大盤", "",
+          "| 交易日 | 夜盤 | 費半 | 台積ADR | NQ | 情境分數 | 判斷 | 加權開盤跳空 | 加權收盤 | 開盤吻合 | 收盤吻合 |",
+          "|---|---|---|---|---|---|---|---|---|---|---|"]
+    f = lambda v: "—" if v is None else f"{v:+.2f}%"
+    yn = lambda v: "—" if v is None else ("✅" if v else "❌")
+    for x in days:
+        p = x["parts"]
+        md.append(f"| {x['date']} | {f(p['台指期夜盤'])} | {f(p['費城半導體'])} | {f(p['台積電ADR'])} | {f(p['那斯達克期貨'])} | "
+                  f"{'—' if x['bias'] is None else x['bias']} | {x['label'] or '—'} | {f(x['twii_gap%'])} | {f(x['twii_chg%'])} | "
+                  f"{yn(x['hit_open'])} | {yn(x['hit_close'])} |")
+    for side, nm in [("long", "多方（突破進場）"), ("short", "空方（跌破放空）")]:
+        s = summary[side]
+        md += ["", f"## {nm}", "", "| 範圍 | 檔數 | 觸發 | 觸發率 | 先到目標1 | 停損 | 勝率 | 平均損益 | 扣成本 | 合計扣成本 |",
+               "|---|---|---|---|---|---|---|---|---|---|"]
+        for k, lab in [("all", "全部"), ("top10", "評分前10"), ("top10_adj", "情境調整後前10")] + [(d, d) for d in s["by_day"]]:
+            v = s[k] if k in s else s["by_day"][k]
+            if not v.get("trig"):
+                md.append(f"| {lab} | {v['n']} | 0 | — | — | — | — | — | — | — |"); continue
+            md.append(f"| {lab} | {v['n']} | {v['trig']} | {v['trig_rate']}% | {v['t1_rate']}% | {v['stop_rate']}% | {v['win_rate']}% | "
+                      f"{v['avg_pnl']:+.2f}% | {v['avg_net']:+.2f}% | {v['sum_net']:+.2f}% |")
+    md += ["", "## 明細（有觸發的單）", "", "| 日期 | 方向 | 名次 | 股票 | 進場 | 停損 | 目標1 | 成交 | 進/出 | 結果 | 損益 | 最大有利 | 最大不利 |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for t in trades:
+        if t.get("fill") is None:
+            continue
+        md.append(f"| {t['date']} | {'多' if t['side']=='long' else '空'} | {t['rank']} | {t['code']} {t['name']} | {t['entry']} | {t['stop']} | {t['t1']} | "
+                  f"{t['fill']} | {t['in']}/{t['out']} | {t['result']} | {t['pnl%']:+.2f}% | {t['mfe%']:+.2f}% | {t['mae%']:+.2f}% |")
+    (DOCS / "backtest.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    print("\n".join(md[:40]))
+
+
+if __name__ == "__main__":
+    main()
