@@ -6,7 +6,7 @@
   const US = [['^IXIC', '那斯達克指數'], ['^GSPC', 'S&P500 指數'], ['^DJI', '道瓊指數']];
   const USR = [['^SOX', '費城半導體指數'], ['TSM', '台積電 ADR'], ['NQ=F', '小那斯達克期貨'], ['ES=F', '小 S&P 期貨'], ['YM=F', '小道瓊期貨']];
   const TECH = ['半導體業', '電子零組件業', '電腦及週邊設備業', '光電業', '通信網路業', '其他電子業', '電子通路業', '資訊服務業', '數位雲端'];
-  const M = { tab: 'tw', twMode: 'line', usSym: '^IXIC', us: {}, tw: {}, kd: null, fut: [], spot: {}, bias: null, chart: null, timer: null };
+  const M = { tab: 'tw', twSel: 't00', twMode: 'line', usSym: '^IXIC', us: {}, tw: {}, kd: null, fut: [], spot: {}, bias: null, chart: null, timer: null };
   const n = v => (v === null || v === undefined || v === '' || isNaN(+v)) ? null : +v;
   const f2 = (v, d = 2) => v == null ? '—' : (+v).toLocaleString('zh-TW', { minimumFractionDigits: d, maximumFractionDigits: d });
   const chgHTML = (d, p, dd = 2) => d == null ? '<span class="flat">—</span>' :
@@ -84,9 +84,8 @@
 
   // ---------- 盤前情境
   function pct(o) { if (!o || o.p == null || !o.pc) return null; return (o.p / o.pc - 1) * 100; }
-  function txf(session) {   // session '1' 夜盤, '0' 日盤：近月台指期
-    const L = (M.fut || []).filter(x => x.s === session && /^TXF[A-Z]\d-/.test(x.id || ''));
-    return L[0] || null;
+  function txf(session) {   // session '1' 夜盤, '0' 日盤：台指期近一（Yahoo 奇摩 WTX&）
+    return (M.fut || []).find(x => x.s === session && n(x.last) != null) || null;
   }
   function computeBias() {
     const night = txf('1'), nr = night && n(night.last) != null ? n(night.rate) : null;
@@ -146,7 +145,7 @@
     svg.onpointermove = move; svg.onpointerdown = move;
     svg.onpointerleave = () => { tip.style.display = 'none'; cross.style.display = 'none'; };
   }
-  function drawLine(el, d, base) {
+  function drawLine(el, d, base, blabel) {
     fit(el);
     const g = d.g || 0, pts = [];
     (d.ts || []).forEach((t, i) => { const c = d.c && d.c[i]; if (c != null) pts.push([t, c]); });
@@ -170,7 +169,7 @@
       <path d="${line}" fill="none" stroke="${UP}" stroke-width="2" clip-path="url(#cu)" vector-effect="non-scaling-stroke"/>
       <path d="${line}" fill="none" stroke="${DN}" stroke-width="2" clip-path="url(#cd)" vector-effect="non-scaling-stroke"/>
       <line x1="${PL}" x2="${W - PR}" y1="${by}" y2="${by}" stroke="#888" stroke-dasharray="4 4"/>
-      <text x="${W - PR + 4}" y="${by - 3}" fill="#bbb" font-size="11">${base ? '昨收' : ''}</text>
+      <text x="${W - PR + 4}" y="${by - 3}" fill="#bbb" font-size="11">${base ? (blabel || '昨收') : ''}</text>
       <text x="${Math.min(xs[iHi] || 0, W - PR - 70)}" y="${(ys[iHi] || 0) - 4}" fill="#efefef" font-size="11">${f2(pts[iHi] ? pts[iHi][1] : null)}</text>
       <text x="${Math.min(xs[iLo], W - PR - 70)}" y="${ys[iLo] + 13}" fill="#efefef" font-size="11">${f2(pts[iLo][1])}</text>
       ${ticks.map(i => `<text x="${xs[i]}" y="${H - 6}" fill="#9c9c9c" font-size="11" text-anchor="middle">${new Date((pts[i][0] + g) * 1000).getUTCHours()}</text>`).join('')}
@@ -199,7 +198,12 @@
   }
   function paintChart() {
     const el = box.querySelector('#moChart');
-    if (M.tab === 'tw') {
+    if (M.tab === 'tw' && M.twSel === 'txf') {
+      const F = txf('1') || txf('0');
+      box.querySelector('#moSeg').style.display = 'none';
+      box.querySelector('#moTtl').textContent = '台指期近一 ' + (F && F.s === '1' ? '夜盤' : '日盤') + '走勢';
+      drawLine(el, F ? { ts: F.ts, c: F.c, g: F.g || 28800 } : {}, F ? n(F.ref) : null, F && F.s === '1' ? '日盤收' : '昨收');
+    } else if (M.tab === 'tw') {
       box.querySelector('#moSeg').style.display = '';
       box.querySelector('#moTtl').textContent = M.twMode === 'k' ? '加權指數 日K' : '加權指數 走勢';
       const t00 = M.spot['t00'] || {};
@@ -232,14 +236,21 @@
       const night = txf('1'), day = txf('0');
       const nightLive = night && n(night.last) != null;
       const F = nightLive ? night : day;
-      C.innerHTML = card('t00', '加權指數', tz, tz != null && ty ? tz - ty : null, tz != null && ty ? (tz / ty - 1) * 100 : null, true) +
+      C.innerHTML = card('t00', '加權指數', tz, tz != null && ty ? tz - ty : null, tz != null && ty ? (tz / ty - 1) * 100 : null, M.twSel === 't00') +
         card('o00', '櫃買指數', oz, oz != null && oy ? oz - oy : null, oz != null && oy ? (oz / oy - 1) * 100 : null) +
-        card('txf', F ? (nightLive ? '台指期夜盤' : '台指期日盤') : '台指期', F ? n(F.last) : null, F ? n(F.diff) : null, F ? n(F.rate) : null);
+        card('txf', F ? (nightLive ? '台指期夜盤' : '台指期日盤') : '台指期', F ? n(F.last) : null, F ? n(F.diff) : null, F ? n(F.rate) : null, M.twSel === 'txf');
       const rows = [];
-      if (day && n(day.last) != null) rows.push(['台指期日盤（' + (day.n || '') + '）', n(day.last), n(day.diff), n(day.rate)]);
-      if (night && n(night.last) != null) rows.push(['台指期夜盤（' + (night.n || '') + '）', n(night.last), n(night.diff), n(night.rate)]);
-      if (nightLive && tz) rows.push(['夜盤 vs 現貨收盤（價差）', n(night.last) - tz, null, null]);
-      R.innerHTML = rows.map(r => `<div class="rw"><span>${r[0]}</span><span class="v ${r[2] > 0 ? 'up' : r[2] < 0 ? 'down' : ''}">${f2(r[1])}</span><span>${r[2] == null ? '' : chgHTML(r[2], r[3])}</span></div>`).join('');
+      if (nightLive) {
+        rows.push(['台指期日盤收盤', n(night.ref), null, null]);
+        rows.push(['台指期夜盤 ›', n(night.last), n(night.diff), n(night.rate)]);
+        if (n(night.hi) != null) rows.push(['夜盤最高 / 最低', f2(night.hi, 0) + ' / ' + f2(night.lo, 0), null, null]);
+      } else if (day) {
+        rows.push(['台指期日盤 ›', n(day.last), n(day.diff), n(day.rate)]);
+        if (n(day.hi) != null) rows.push(['日盤最高 / 最低', f2(day.hi, 0) + ' / ' + f2(day.lo, 0), null, null]);
+      }
+      if (F && tz) rows.push(['期貨 vs 現貨（價差）', n(F.last) - tz, null, null]);
+      R.innerHTML = rows.map(r => `<div class="rw"${/›/.test(r[0]) ? ' data-id="txf" style="cursor:pointer"' : ''}><span>${r[0]}</span><span class="v ${r[2] > 0 ? 'up' : r[2] < 0 ? 'down' : ''}">${typeof r[1] === 'string' ? r[1] : f2(r[1])}</span><span>${r[2] == null ? '' : chgHTML(r[2], r[3])}</span></div>`).join('');
+      box.querySelectorAll('#moCards .ic[data-id="t00"], #moCards .ic[data-id="txf"], #moRows .rw[data-id]').forEach(el => el.onclick = () => { M.twSel = el.dataset.id; paint(true); });
     } else {
       const mk = ([id, nm]) => { const d = M.us[id] || {}; const p = d.p, pc = d.pc; return card(id, nm, p, p != null && pc ? p - pc : null, p != null && pc ? (p / pc - 1) * 100 : null, id === M.usSym); };
       C.innerHTML = US.map(mk).join('');
