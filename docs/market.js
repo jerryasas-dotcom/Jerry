@@ -55,7 +55,8 @@
     <div class="cards3" id="moCards"></div>
     <div class="rows" id="moRows"></div>
     <div class="note" id="moNote"></div>`;
-  sec.insertBefore(box, sec.firstChild);
+  const lightEl = document.getElementById('light');  // 即時燈號放最上面，市場總覽接在後面
+  if (lightEl) lightEl.after(box); else sec.insertBefore(box, sec.firstChild);
   box.querySelectorAll('.motab').forEach(b => b.onclick = () => {
     box.querySelectorAll('.motab').forEach(x => x.classList.toggle('on', x === b)); M.tab = b.dataset.t; paint(true);
   });
@@ -95,6 +96,7 @@
     const w = ok.reduce((a, p) => a + p[2], 0);
     const b = ok.reduce((a, p) => a + p[1] * p[2], 0) / w;
     M.bias = { v: b, parts, label: b >= 0.5 ? '偏多' : b <= -0.5 ? '偏空' : '中性', pts: Math.max(-3, Math.min(3, b * 1.5)) };
+    window.CL_BIAS = M.bias;
   }
   function paintBias() {
     const el = box.querySelector('#moBias'), B = M.bias;

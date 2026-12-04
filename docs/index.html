@@ -112,6 +112,17 @@
   .rules{font-size:12px;color:var(--ink-2);line-height:1.7;margin:0;padding-left:18px}
   #log{white-space:pre-wrap;font:12px/1.5 ui-monospace,Menlo,monospace;background:#000;border-radius:8px;padding:10px;max-height:260px;overflow:auto;display:none;margin-top:10px;color:#cfcfcf}
   .empty{color:var(--ink-2);padding:20px 0;text-align:center}
+  /* ---- 即時燈號 ---- */
+  .light{display:flex;gap:14px;align-items:center;background:var(--surface);border:1px solid var(--ring);border-radius:10px;padding:12px 16px;margin-bottom:14px}
+  .lamp{width:34px;height:34px;border-radius:50%;flex:0 0 34px;background:#444;box-shadow:inset 0 -3px 6px rgba(0,0,0,.4)}
+  .lamp.red{background:var(--up);box-shadow:0 0 14px rgba(229,72,77,.7)}
+  .lamp.green{background:var(--down);box-shadow:0 0 14px rgba(47,158,90,.7)}
+  .lamp.yellow{background:var(--warn);box-shadow:0 0 14px rgba(251,179,21,.6)}
+  .lamp.gray{background:#4a4a4a}
+  .light .lt{font-size:18px;font-weight:700}
+  .light .ls{font-size:12px;color:var(--ink-2);line-height:1.5}
+  .light .lr{margin-left:auto;font-size:11px;color:var(--ink-2);text-align:right;line-height:1.5;white-space:nowrap}
+  @media(max-width:760px){.light{padding:10px 12px;gap:10px}.lamp{width:28px;height:28px;flex-basis:28px}.light .lt{font-size:16px}.light .lr{display:none}}
   @media(max-width:760px){
     body{font-size:15px;padding-bottom:env(safe-area-inset-bottom)}
     header{position:static;padding:10px 12px calc(8px) 12px;gap:6px 14px;padding-top:max(10px,env(safe-area-inset-top))}
@@ -155,10 +166,12 @@
 <main>
   <section>
     <div class="err" id="err"></div>
+    <div class="light" id="light"><div class="lamp gray" id="lamp"></div><div><div class="lt" id="lightT">—</div><div class="ls" id="lightS"></div></div>
+      <div class="lr">燈號規則（回測驗證）<br>09:15 前不進場・09:15 後<br>加權在開盤價上＝只做多／下＝只做空</div></div>
     <div class="tiles">
-      <div class="tile"><div class="n" id="tTrig">0</div><div class="t">已觸發（多＋空）</div></div>
+      <div class="tile"><div class="n" id="tTrig">0</div><div class="t">已進場（多＋空）</div></div>
       <div class="tile"><div class="n" id="tTgt">0</div><div class="t">已達目標</div></div>
-      <div class="tile"><div class="n" id="tStop">0</div><div class="t">觸發後停損</div></div>
+      <div class="tile"><div class="n" id="tStop">0</div><div class="t">停損出場</div></div>
       <div class="tile"><div class="n" id="tNear">0</div><div class="t">距進場 &lt; 0.5%</div></div>
     </div>
     <div class="card">
@@ -192,10 +205,9 @@
     <div class="card">
       <h2>操作紀律</h2>
       <ol class="rules">
-        <li>09:00–09:15 不進場，先記開盤 5 分鐘高低點。</li>
-        <li>開盤已超過進場價 0.5 ATR → 不追，等拉回 P。</li>
-        <li>多方開低於 P／空方開高於 P → 取消該檔。</li>
-        <li>突破時 5 分 K 量 &gt; 前 3 根均量，且大盤同向才進。</li>
+        <li>09:00–09:15 不進場（開盤追價是回測中最大的虧損來源）。</li>
+        <li>09:15 後看燈號：加權在開盤價之上只做多、之下只做空、貼近開盤價觀望。</li>
+        <li>現價一開始就超過目標 1 → 不追。</li>
         <li>每筆風險 ≤ 本金 0.5–1%；單日虧損達 2% 停手。</li>
         <li>到目標 1 出一半，停損移到成本；13:20 前全部平倉。</li>
         <li>放空須有當沖資格，且無「暫停先賣後買」註記。</li>
@@ -209,7 +221,9 @@
 
 <script>
 const $ = s => document.querySelector(s);
-const state = { report:null, quotes:{}, side:'long', sort:null, prevStatus:{}, timer:null };
+const state = { report:null, quotes:{}, side:'long', sort:null, prevStatus:{}, timer:null, idx:null, entries:{}, ekey:'' };
+// 即時調整規則（依回測結果）：09:15 後才進場；大盤濾網；13:20 後不新增進場；13:25 收盤前出場
+const LIVE = { start: 9*60+15, lastEntry: 13*60+20, exitAll: 13*60+25, band: 0.05, stockOpen: false };
 const num = v => (v===null||v===undefined||v===''||isNaN(+v)) ? null : +v;
 const fmt = (v,d) => v==null ? '—' : (+v).toLocaleString('zh-TW',{minimumFractionDigits:d??(Math.abs(v)<100?2:(Math.abs(v)<1000?1:0)),maximumFractionDigits:d??2});
 const pct = (a,b) => (a==null||b==null||!b) ? null : (a/b-1)*100;
@@ -259,8 +273,8 @@ async function loadQuotes(force){
   try{
     const js = await fetch(`${PROXY}?codes=${codes.join(',')}&t=${Date.now()}`).then(x=>{ if(!x.ok) throw new Error('HTTP '+x.status); return x.json(); });
     const q={}; for(const it of (js.msgArray||[])){ const p=parseMis(it); q[p.code]=p; }
-    setIdx('taiex',q['t00']); setIdx('otc',q['o00']); delete q['t00']; delete q['o00'];
-    state.quotes=q;
+    setIdx('taiex',q['t00']); setIdx('otc',q['o00']); state.idx=q['t00']||null; delete q['t00']; delete q['o00'];
+    state.quotes=q; trackEntries();
     const t=(js.msgArray||[]).map(x=>x.t).filter(Boolean).sort().pop();
     $('#clock').textContent='報價 '+(t||'—');
     hideErr();
@@ -280,39 +294,101 @@ function levels(row, side){
     ? {entry:num(row['突破進場']),stop:num(row['突破停損']),t1:num(row['目標1']),t2:num(row['目標2']),pb:num(row['拉回進場']),pbs:num(row['拉回停損']),P:num(row['P']),atr:num(row['ATR14'])}
     : {entry:num(row['跌破放空']),stop:num(row['空單停損']),t1:num(row['目標1']),t2:num(row['目標2']),pb:num(row['反彈空點']),pbs:num(row['反彈空停損']),P:num(row['P']),atr:num(row['ATR14'])};
 }
+// ---------- 即時燈號（大盤濾網）
+const tmin = () => { const t=tpeNow(); return t.getHours()*60+t.getMinutes(); };
+const hhmm = () => { const t=tpeNow(); return String(t.getHours()).padStart(2,'0')+':'+String(t.getMinutes()).padStart(2,'0'); };
+function freshDay(){ const x=state.idx, r=state.report; return !!(x && x.date && r && r.date && String(x.date) > String(r.date)); }
+function marketLight(){
+  const t=tpeNow(), d=t.getDay(), m=tmin(), x=state.idx, B=window.CL_BIAS;
+  const bTxt = B ? `盤前情境 ${B.label} ${B.v>0?'+':''}${B.v.toFixed(2)}（只用來預估開盤方向）` : '';
+  if(d===0||d===6) return {k:'closed',c:'gray',t:'休市',s:'下個交易日 09:15 後亮燈。'+(bTxt?' '+bTxt:'')};
+  if(!freshDay() || m<9*60) return {k:'pre',c:'gray',t:'開盤前',s:'09:15 後依加權指數相對開盤價決定只做多或只做空。'+(bTxt?' '+bTxt:'')};
+  const diff = (x.price!=null && x.open) ? (x.price/x.open-1)*100 : null;
+  const dTxt = diff==null ? '' : `加權 ${fmt(x.price,2)}・開盤 ${fmt(x.open,2)}（${diff>0?'+':''}${diff.toFixed(2)}%）`;
+  if(m>13*60+30) return {k:'closed',c:'gray',t:'已收盤',s:dTxt};
+  if(m<LIVE.start) return {k:'obs',c:'yellow',t:'觀察期：09:15 後才進場',s:dTxt};
+  if(m>=LIVE.lastEntry) return {k:'late',c:'gray',t:'13:20 後不新增進場',s:'持有部位 13:25 前出場。'+dTxt};
+  if(diff==null) return {k:'na',c:'gray',t:'等待大盤報價',s:''};
+  if(diff>LIVE.band) return {k:'long',c:'red',t:'▲ 只做多',s:dTxt+'：大盤在開盤價之上'};
+  if(diff<-LIVE.band) return {k:'short',c:'green',t:'▼ 只做空',s:dTxt+'：大盤在開盤價之下'};
+  return {k:'flat',c:'yellow',t:'觀望',s:dTxt+'：大盤貼近開盤價，多空都先不進場'};
+}
+function renderLight(){
+  const L=marketLight();
+  $('#lamp').className='lamp '+L.c; $('#lightT').textContent=L.t; $('#lightS').textContent=L.s;
+  if(state.prevLight && state.prevLight!==L.k && ['long','short'].includes(L.k)) beep('trig');
+  state.prevLight=L.k;
+  return L;
+}
+
+// ---------- 進場紀錄（只用輪詢當下看得到的報價；存在這支手機／電腦的瀏覽器，重新整理不會消失）
+function loadEntries(){
+  const key='cl_entries_'+((state.idx&&state.idx.date)||'');
+  if(key===state.ekey) return; state.ekey=key;
+  try{ state.entries=JSON.parse(localStorage.getItem(key)||'{}'); }catch(e){ state.entries={}; }
+}
+function saveEntries(){ try{ localStorage.setItem(state.ekey, JSON.stringify(state.entries)); }catch(e){} }
+function trackEntries(){
+  const r=state.report; if(!r||!r.date||!freshDay()) return;
+  loadEntries();
+  const L=marketLight(), m=tmin(); let changed=false;
+  for(const side of ['long','short']) for(const row of ((side==='long'?r.longs:r.shorts)||[])){
+    const code=row['代號'], q=state.quotes[code]; if(!q||q.price==null) continue;
+    const key=side+code, Lv=levels(row,side), p=q.price, up=side==='long';
+    let e=state.entries[key];
+    if(!e){
+      if(m<LIVE.start || m>=LIVE.lastEntry || L.k!==side) continue;
+      if(LIVE.stockOpen && q.open!=null && !(up ? p>q.open : p<q.open)) continue;
+      if(!(up ? p>=Lv.entry : p<=Lv.entry)) continue;
+      if(up ? p>=Lv.t1 : p<=Lv.t1){ state.entries[key]={skip:true,t:hhmm()}; changed=true; continue; }
+      state.entries[key]={fill:p,t:hhmm(),h0:q.high,l0:q.low,max:p,min:p,res:'open',stop:Lv.stop}; changed=true; continue;
+    }
+    if(e.skip || !['open','t1'].includes(e.res)) continue;
+    // 當日高低點是單調的：比進場當下更高／更低，代表是進場後才出現的
+    e.max=Math.max(e.max,p,(q.high>e.h0?q.high:p)); e.min=Math.min(e.min,p,(q.low<e.l0?q.low:p));
+    const hitStop = up ? e.min<=e.stop : e.max>=e.stop;
+    const hitT1 = up ? e.max>=Lv.t1 : e.min<=Lv.t1, hitT2 = up ? e.max>=Lv.t2 : e.min<=Lv.t2;
+    if(hitStop){ e.res = e.res==='t1' ? 'be' : 'stop'; e.exit=e.stop; e.out=hhmm(); }
+    else if(hitT2){ if(e.res==='open') e.t1px=Lv.t1; e.res='t2'; e.exit=Lv.t2; e.out=hhmm(); }
+    else if(e.res==='open' && hitT1){ e.res='t1'; e.t1px=Lv.t1; e.stop=e.fill; e.h0=q.high; e.l0=q.low; e.max=p; e.min=p; }
+    else if(m>=LIVE.exitAll){ e.res = e.res==='t1' ? 't1close' : 'close'; e.exit=p; e.out=hhmm(); }
+    changed=true;
+  }
+  if(changed) saveEntries();
+}
+function entryPnl(e, p, side){
+  const s = side==='long'?1:-1, r=v=>(v/e.fill-1)*100*s;
+  if(e.res==='open') return r(p);
+  if(e.res==='t1') return 0.5*r(e.t1px)+0.5*r(p);
+  if(['t2','be','t1close'].includes(e.res)) return 0.5*r(e.t1px)+0.5*r(e.exit);
+  return r(e.exit);
+}
 function status(row, side, q){
   const L=levels(row,side);
   // 報價還是名單資料日（或更早）的收盤價 → 新的交易日還沒開始，不判斷觸發
   if(q && q.date && state.report && state.report.date && String(q.date) <= String(state.report.date)) return {k:'pre',txt:'待開盤',cls:'b-muted',icon:'◌',dist:null};
   if(!q||q.price==null||q.open==null) return {k:'wait',txt:PROXY?'未開盤':'無報價',cls:'b-muted',icon:'◌',dist:null};
-  const p=q.price, dist = side==='long' ? (L.entry-p)/p*100 : (p-L.entry)/p*100;
-  if(side==='long'){
-    const gap = q.open > L.entry + 0.5*L.atr;
-    if(q.high>=L.entry){
-      if(p<=L.stop) return {k:'stop',txt:'跌破停損',cls:'b-crit',icon:'✕',dist};
-      if(q.high>=L.t2) return {k:'tgt',txt:'達目標 2',cls:'b-good',icon:'✓✓',dist};
-      if(q.high>=L.t1) return {k:'tgt',txt:'達目標 1',cls:'b-good',icon:'✓',dist};
-      if(gap) return {k:'gap',txt:'跳空過大 勿追',cls:'b-warn',icon:'!',dist};
-      return {k:'trig',txt:'已突破',cls:'b-good',icon:'▲',dist};
-    }
-    if(q.open<L.P) return {k:'cancel',txt:'開低於 P 取消',cls:'b-muted',icon:'–',dist};
-    if(p<L.pbs) return {k:'cancel',txt:'轉弱 取消',cls:'b-muted',icon:'–',dist};
-    if(q.low<=L.pb) return {k:'pb',txt:'拉回買點區',cls:'b-info',icon:'↺',dist};
-    return {k:'wait',txt:`等待突破 ${dist.toFixed(1)}%`,cls:'b-muted',icon:'…',dist};
-  } else {
-    const gap = q.open < L.entry - 0.5*L.atr;
-    if(q.low<=L.entry){
-      if(p>=L.stop) return {k:'stop',txt:'回升停損',cls:'b-crit',icon:'✕',dist};
-      if(q.low<=L.t2) return {k:'tgt',txt:'達目標 2',cls:'b-good',icon:'✓✓',dist};
-      if(q.low<=L.t1) return {k:'tgt',txt:'達目標 1',cls:'b-good',icon:'✓',dist};
-      if(gap) return {k:'gap',txt:'跳空過低 勿追',cls:'b-warn',icon:'!',dist};
-      return {k:'trig',txt:'已跌破',cls:'b-good',icon:'▼',dist};
-    }
-    if(q.open>L.P) return {k:'cancel',txt:'開高於 P 取消',cls:'b-muted',icon:'–',dist};
-    if(p>L.pbs) return {k:'cancel',txt:'轉強 取消',cls:'b-muted',icon:'–',dist};
-    if(q.high>=L.pb) return {k:'pb',txt:'反彈空點區',cls:'b-info',icon:'↻',dist};
-    return {k:'wait',txt:`等待跌破 ${dist.toFixed(1)}%`,cls:'b-muted',icon:'…',dist};
+  const p=q.price, up=side==='long', dist = up ? (L.entry-p)/p*100 : (p-L.entry)/p*100;
+  const e=state.entries[side+row['代號']], m=tmin(), ar=up?'▲':'▼';
+  if(e && e.skip) return {k:'gap',txt:'一出現就過目標1 不追',cls:'b-warn',icon:'!',dist};
+  if(e){
+    const pl=entryPnl(e,p,side), plT=`${pl>=0?'+':''}${pl.toFixed(2)}%`;
+    const map={open:['trig',`持有中 ${e.t} 進 ${fmt(e.fill)}　${plT}`,'b-good',ar],
+               t1:['tgt',`達目標1・停損移到成本　${plT}`,'b-good','✓'],
+               t2:['tgt',`達目標2 出場　${plT}`,'b-good','✓✓'],
+               be:['tgt',`目標1後保本出場　${plT}`,'b-good','✓'],
+               stop:['stop',`停損出場 ${e.out}　${plT}`,'b-crit','✕'],
+               close:['done',`收盤前出場　${plT}`,pl>=0?'b-good':'b-crit','■'],
+               t1close:['tgt',`目標1＋收盤前出場　${plT}`,'b-good','✓']}[e.res];
+    return {k:map[0],txt:map[1],cls:map[2],icon:map[3],dist};
   }
+  if(m<LIVE.start) return {k:'obs',txt:`觀察中（09:15 後才進場）距進場 ${dist.toFixed(1)}%`,cls:'b-muted',icon:'◔',dist};
+  if(m>=LIVE.lastEntry) return {k:'cancel',txt:'13:20 後不新增進場',cls:'b-muted',icon:'–',dist};
+  const Lt=marketLight();
+  if(Lt.k!==side) return {k:'block',txt:Lt.k==='flat'?'大盤觀望：暫不進場':`大盤${up?'偏弱':'偏強'}：暫不${up?'做多':'放空'}`,cls:'b-muted',icon:'⏸',dist};
+  if(LIVE.stockOpen && !(up ? p>q.open : p<q.open)) return {k:'block',txt:`個股在開盤價${up?'下':'上'}：暫不進場`,cls:'b-muted',icon:'⏸',dist};
+  if(up ? p>=L.entry : p<=L.entry) return {k:'trig',txt:'進場訊號',cls:'b-good',icon:ar,dist};
+  return {k:'wait',txt:`可進場・等待${up?'突破':'跌破'} ${dist.toFixed(1)}%`,cls:'b-info',icon:'…',dist};
 }
 
 // ---------- 價位條
@@ -348,13 +424,14 @@ const COLS = side => [
   {k:'score',t:'評分'},
 ];
 function render(){
+  renderLight();
   const r=state.report; const side=state.side; const tbl=$('#tbl');
   if(!r||!r.date){ tbl.innerHTML=`<tr><td class="empty">${r&&r.error||'載入中…'}</td></tr>`; return; }
   const rows=(side==='long'?r.longs:r.shorts)||[];
   let all=[]; let cnt={trig:0,tgt:0,stop:0,near:0};
   for(const s of ['long','short']) for(const row of ((s==='long'?r.longs:r.shorts)||[])){
     const st=status(row,s,state.quotes[row['代號']]);
-    if(['trig','tgt','stop','gap'].includes(st.k)) cnt.trig++;
+    if(['trig','tgt','stop','done'].includes(st.k)) cnt.trig++;
     if(st.k==='tgt') cnt.tgt++; if(st.k==='stop') cnt.stop++;
     if(st.k==='wait'&&st.dist!=null&&st.dist>=0&&st.dist<0.5) cnt.near++;
     const key=s+row['代號'];
@@ -541,6 +618,6 @@ saveWatch();
 loadStocks().then(()=>{ loadReport(); });
 schedule();
 </script>
-<script src="market.js?v=20261204b"></script>
+<script src="market.js?v=20261205a"></script>
 </body>
 </html>
