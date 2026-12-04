@@ -206,6 +206,32 @@ def simulate(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float
             "mfe%": round((best / fill - 1) * 100 * sgn, 2), "mae%": round((worst / fill - 1) * 100 * sgn, 2)}
 
 
+def tick(p: float) -> float:
+    return 0.01 if p < 10 else 0.05 if p < 50 else 0.1 if p < 100 else 0.5 if p < 500 else 1 if p < 1000 else 5
+
+
+RULES = {"open": "原規則（09:00 起突破就進場）", "0915": "09:15 後才進場",
+         "orb": "09:15 後＋突破開盤 15 分鐘高點（空：跌破低點）"}
+
+
+def simulate_rule(bars: pd.DataFrame, side: str, entry: float, stop: float, t1: float, t2: float, rule: str) -> dict:
+    if rule == "open" or bars.empty:
+        return simulate(bars, side, entry, stop, t1, t2)
+    pre, post = bars[bars["hm"] < "09:15"], bars[bars["hm"] >= "09:15"].reset_index(drop=True)
+    e = entry
+    if rule == "orb" and not pre.empty:
+        if side == "long":
+            ph = float(pre["h"].max()); e = max(entry, round(ph + tick(ph), 2))
+        else:
+            pl = float(pre["l"].min()); e = min(entry, round(pl - tick(pl), 2))
+        # 進場價被墊高（壓低）到已經越過停損另一側時，原本的停損就不合理，視為不進場
+        if (side == "long" and e <= stop) or (side == "short" and e >= stop):
+            return {"result": "未觸發"}
+    res = simulate(post, side, e, stop, t1, t2)
+    res["entry_used"] = e
+    return res
+
+
 def taifex_night(start: str, end: str) -> dict:
     """{交易日: 夜盤漲跌%}（期交所把 15:00 開始的夜盤歸到下一個交易日）"""
     try:
@@ -247,6 +273,7 @@ def ret_before(df: pd.DataFrame, date: str) -> float | None:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=3)
+    ap.add_argument("--rule", default="0915", choices=list(RULES), help="明細與主要統計用的進場規則")
     a = ap.parse_args()
 
     global INTRA_RANGE
@@ -315,7 +342,9 @@ def main():
                 if not bars.empty and abs(bars["o"].iloc[0] / r["收"] - 1) > 0.11:
                     res = {"result": "資料異常"}  # 開盤價超出漲跌幅，代表抓到的不是同一檔或資料有誤
                 else:
-                    res = simulate(bars, side, r[ecol], r[scol], r["目標1"], r["目標2"])
+                    res = simulate_rule(bars, side, r[ecol], r[scol], r["目標1"], r["目標2"], a.rule)
+                    res["v"] = {k: {kk: vv for kk, vv in simulate_rule(bars, side, r[ecol], r[scol], r["目標1"], r["目標2"], k).items()
+                                    if kk in ("result", "pnl%", "net%", "in")} for k in RULES}
                 adj = 0
                 if bias is not None:
                     pts = max(-3, min(3, bias * 1.5))
@@ -352,7 +381,7 @@ def main():
     (DOCS / "data" / "backtest.json").write_text(json.dumps(payload, ensure_ascii=False, default=lambda o: o.item() if hasattr(o, "item") else str(o)), encoding="utf-8")
 
     # ---- Markdown 報告
-    md = [f"# 沖浪模型回測（最近 {a.days} 個交易日）", "",
+    md = [f"# 沖浪模型回測（最近 {a.days} 個交易日，主要規則：{RULES[a.rule]}）", "",
           f"產生時間 {payload['generated']}；成本以 {COST:.2f}% 計（手續費 6 折＋當沖稅）。", "",
           "## 盤前情境 vs 實際大盤", "",
           "| 交易日 | 夜盤 | 費半 | 台積ADR | NQ | 情境分數 | 判斷 | 加權開盤跳空 | 加權收盤 | 開盤吻合 | 收盤吻合 |",
@@ -364,6 +393,28 @@ def main():
         md.append(f"| {x['date']} | {f(p['台指期夜盤'])} | {f(p['費城半導體'])} | {f(p['台積電ADR'])} | {f(p['那斯達克期貨'])} | "
                   f"{'—' if x['bias'] is None else x['bias']} | {x['label'] or '—'} | {f(x['twii_gap%'])} | {f(x['twii_chg%'])} | "
                   f"{yn(x['hit_open'])} | {yn(x['hit_close'])} |")
+    TRIG = ["停損", "目標1後保本出場", "目標2", "目標1＋收盤出場", "收盤出場"]
+    md += ["", "## 進場時間規則比較", "", f"明細與下方統計採用：**{RULES[a.rule]}**", "",
+           "| 方向 | 規則 | 進場筆數 | 勝率 | 停損率 | 平均（扣成本） | 合計（扣成本） | 各日合計 |", "|---|---|---|---|---|---|---|---|"]
+    comp = {}
+    for side, nm in [("long", "多"), ("short", "空")]:
+        for k, lab in RULES.items():
+            rows_ = [(t["date"], t["v"][k]) for t in trades if t["side"] == side and "v" in t]
+            got = [(d_, v) for d_, v in rows_ if v["result"] in TRIG]
+            if not got:
+                md.append(f"| {nm} | {lab} | 0 | — | — | — | — | — |"); continue
+            n_ = len(got); net = [v["net%"] for _, v in got]
+            win = sum(1 for _, v in got if v["pnl%"] > 0) / n_ * 100
+            stp = sum(1 for _, v in got if v["result"] == "停損") / n_ * 100
+            byd = {}
+            for d_, v in got:
+                byd[d_] = byd.get(d_, 0) + v["net%"]
+            comp[f"{side}_{k}"] = {"n": n_, "win": round(win, 1), "stop": round(stp, 1), "avg_net": round(sum(net) / n_, 2),
+                                   "sum_net": round(sum(net), 2), "by_day": {d_: round(x, 2) for d_, x in byd.items()}}
+            md.append(f"| {nm} | {lab} | {n_} | {win:.0f}% | {stp:.0f}% | {sum(net) / n_:+.2f}% | {sum(net):+.2f}% | "
+                      + "、".join(f"{d_[4:6]}/{d_[6:]} {x:+.1f}%" for d_, x in sorted(byd.items())) + " |")
+    payload["compare"] = comp
+    (DOCS / "data" / "backtest.json").write_text(json.dumps(payload, ensure_ascii=False, default=lambda o: o.item() if hasattr(o, "item") else str(o)), encoding="utf-8")
     for side, nm in [("long", "多方（突破進場）"), ("short", "空方（跌破放空）")]:
         s = summary[side]
         md += ["", f"## {nm}", "", "| 範圍 | 檔數 | 觸發 | 觸發率 | 先到目標1 | 停損 | 勝率 | 平均損益 | 扣成本 | 合計扣成本 |",
